@@ -26,7 +26,7 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 
 ## 环境要求
 
-- dsh ≥ 0.2.2-rc.1（`dsh.compatibility` 与 `peerDependencies` 都按这个下限声明，低于它会被 dsh 判为不兼容并禁用）
+- dsh ≥ 0.2.3-alpha.2（`dsh.compatibility` 与 `peerDependencies` 都按这个下限声明，低于它会被 dsh 判为不兼容并禁用）
 - Node.js ≥ 22.5.0（随 dsh 的要求）
 - pnpm（`dsh plugin` 安装依赖时用，桌面版自带）
 - git（从 git 地址安装时用；仓库已在本地则不必）

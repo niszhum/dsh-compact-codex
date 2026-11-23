@@ -33,7 +33,7 @@ foreach ($p in @("schemastery", "cordis", "dsh-compaction", "dsh-compaction-basi
 
 dsh 装到别的路径时，改 `$src` 即可。`node_modules/` 已在 `.gitignore` 中。
 
-`peerDependencies` 里 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的版本范围按 **dsh 版本**写（这里统一是 `>=0.2.2-rc.1`），不是按包自身版本：dsh 的 `unmetRequirements` 校验的是「运行时版本是否落在这个范围里」。写错会让插件被判不兼容并禁用，日志是 `Plugin <name>@<version> is incompatible with dsh <ver>: requirements {...}`。`@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery` 不参与这条校验（只查 `@deepseek-ai/dsh` 与 `dsh-*` 前缀），但声明它们能帮 pnpm 摆对布局。
+`peerDependencies` 里 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的版本范围按 **dsh 版本**写（这里统一是 `>=0.2.3-alpha.2`），不是按包自身版本：dsh 的 `unmetRequirements` 校验的是「运行时版本是否落在这个范围里」。写错会让插件被判不兼容并禁用，日志是 `Plugin <name>@<version> is incompatible with dsh <ver>: requirements {...}`。`@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery` 不参与这条校验（只查 `@deepseek-ai/dsh` 与 `dsh-*` 前缀），但声明它们能帮 pnpm 摆对布局。
 
 ## dsh 升级后
 

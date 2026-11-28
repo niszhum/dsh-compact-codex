@@ -251,3 +251,14 @@ test('交接信息先给最新请求与上一轮回复，起点压在它们之�
 	assert.ok(at('## 任务起点') < at('继续之前先确认三件事'), '收尾指令仍在最末')
 	assert.equal(handoff.split('接着做').length - 1, 1, '最新请求不重复占轨迹')
 })
+
+test('headroomTokens 默认 0：阈值只受输出预留约束', () => {
+	// 273K 窗口、128K 输出预留：min(0.8 × 273000, 273000 − 128000 − 0) = 145000
+	const spec = __test.resolveBudgetSpec({}, { provider: 'p', model: 'm' }, 273_000, 128_000)
+	assert.equal(spec.thresholdTokens, 145_000)
+})
+
+test('显式设回 65536 时恢复基类的触发点', () => {
+	const spec = __test.resolveBudgetSpec({ headroomTokens: 65_536 }, { provider: 'p', model: 'm' }, 273_000, 128_000)
+	assert.equal(spec.thresholdTokens, 79_464)
+})

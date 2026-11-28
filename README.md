@@ -131,7 +131,7 @@ Do not end the turn first: an idle window at the compaction point has no step le
 | `coldMinTokens` | `100000` | 冷缓存换窗的上下文下限，低于此值时换窗省下的重写不足以抵消换窗本身 |
 | `checkEveryMs` | `15000` | 缓存保活检查的周期（另有 idle 事件补一次机会） |
 
-其余字段与 `dsh-compaction-basic` 完全一致，语义不变。载入期校验同样适用：`retainTokens` 必须小于 `thresholdTokens`，`retainRatio` 必须小于 `thresholdRatio`。
+其余字段与 `dsh-compaction-basic` 一致，只有 `headroomTokens` 的默认值不同：这里是 `0`。换窗不调模型，不需要为摘要请求预留余量，阈值因此只受输出预留约束（`W − reserved`）；显式设回 `65536` 就恢复基类的触发点。载入期校验同样适用：`retainTokens` 必须小于 `thresholdTokens`，`retainRatio` 必须小于 `thresholdRatio`。
 
 **不要直接改 `cordis.patch.yml`**，它每次都会被 `sync-presets.mjs` 覆盖。把要注入的配置写成同目录的 `preset-config.json`，再跑 `node ./sync-presets.mjs`，配置会挂到三个 preset 的压缩行上：
 

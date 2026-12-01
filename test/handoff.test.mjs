@@ -7,7 +7,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { __test } from '../lib/index.js'
+import { CodexCompactionEngine, __test } from '../lib/index.js'
 import { appendAutoSnapshot, renderHome, stampEntry, tasksOf, validateAppend } from '../lib/ledger.js'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -261,4 +261,53 @@ test('headroomTokens 默认 0：阈值只受输出预留约束', () => {
 test('显式设回 65536 时恢复基类的触发点', () => {
 	const spec = __test.resolveBudgetSpec({ headroomTokens: 65_536 }, { provider: 'p', model: 'm' }, 273_000, 128_000)
 	assert.equal(spec.thresholdTokens, 79_464)
+})
+
+/** 造一个只够跑压缩入口的引擎壳：compactRegion 换成本地记录，不启动 dsh。 */
+function resetProbeEngine({ atThreshold, totalTokens = 1000 }) {
+	const engine = Object.create(CodexCompactionEngine.prototype)
+	const calls = []
+	engine.config = { thresholdRatio: 0.8, headroomTokens: 0, modelPolicies: [] }
+	engine.ctx = {
+		llm: { resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 20_000 }) },
+		tokenMeter: { measure: () => ({ totalTokens }) }
+	}
+	engine.reachedThreshold = async () => atThreshold
+	engine.compactRegion = async (start, end) => {
+		calls.push({ start, end })
+		return { shadowedSeqs: [start] }
+	}
+	const events = new Map([
+		[1, { type: 'system/message', seq: 1 }],
+		[2, { type: 'user/message', seq: 2, data: { source: { kind: 'user' } } }],
+		[3, { type: 'assistant/message', seq: 3 }],
+		[4, { type: 'tool/result', seq: 4 }]
+	])
+	const session = {
+		id: 'probe-reset-' + (atThreshold ? 'armed' : 'direct'),
+		seq: 5,
+		requestHeader: () => ({ config: { provider: 'p', model: 'm', maxTokens: 20_000 } }),
+		surface: { nodes: [1, 2, 3, 4] },
+		eventAt: (seq) => events.get(Number(seq))
+	}
+	return { engine, calls, agent: { session } }
+}
+
+test('未到阈值时压力压缩整窗替换：从系统头之后一直到表面末尾', async () => {
+	const { engine, calls, agent } = resetProbeEngine({ atThreshold: false })
+	await engine.compactIfNeeded(agent, 'pressure', undefined)
+	assert.deepEqual(calls, [{ start: 2, end: 4 }], '不是 retainTokens 尾段，而是整窗')
+})
+
+test('到点且账本为空时让出一步，交给压前提醒', async () => {
+	const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
+	const result = await engine.compactIfNeeded(agent, 'pressure', undefined)
+	assert.equal(result, null, '这一步不压，提醒才赶得上')
+	assert.deepEqual(calls, [])
+})
+
+test('context-overflow 不推迟，直接整窗', async () => {
+	const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
+	await engine.compactIfNeeded(agent, 'context-overflow', undefined)
+	assert.deepEqual(calls, [{ start: 2, end: 4 }], '溢出补救晚一步就是失败')
 })

@@ -293,10 +293,13 @@ function resetProbeEngine({ atThreshold, totalTokens = 1000 }) {
 	return { engine, calls, agent: { session } }
 }
 
-test('未到阈值时压力压缩整窗替换：从系统头之后一直到表面末尾', async () => {
+test('未到阈值时压力路径每步都不换窗', async () => {
 	const { engine, calls, agent } = resetProbeEngine({ atThreshold: false })
-	await engine.compactIfNeeded(agent, 'pressure', undefined)
-	assert.deepEqual(calls, [{ start: 2, end: 4 }], '不是 retainTokens 尾段，而是整窗')
+	const first = await engine.compactIfNeeded(agent, 'pressure', undefined)
+	const second = await engine.compactIfNeeded(agent, 'pressure', undefined)
+	assert.equal(first, null, '未到阈值不压')
+	assert.equal(second, null, '账本为空也不能把阈值门变成一次推迟')
+	assert.deepEqual(calls, [], 'resetWindow 不该被调用')
 })
 
 test('到点且账本为空时让出一步，交给压前提醒', async () => {
@@ -306,8 +309,16 @@ test('到点且账本为空时让出一步，交给压前提醒', async () => {
 	assert.deepEqual(calls, [])
 })
 
-test('context-overflow 不推迟，直接整窗', async () => {
+test('让出一步之后，下一次步边界整窗替换到表面末尾', async () => {
 	const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
+	await engine.compactIfNeeded(agent, 'pressure', undefined)
+	const result = await engine.compactIfNeeded(agent, 'pressure', undefined)
+	assert.deepEqual(calls, [{ start: 2, end: 4 }], '系统头之后一直到末尾')
+	assert.ok(result !== null, '到点且账本已催过一次，这一步照压')
+})
+
+test('context-overflow 不判阈值、不推迟，直接整窗', async () => {
+	const { engine, calls, agent } = resetProbeEngine({ atThreshold: false })
 	await engine.compactIfNeeded(agent, 'context-overflow', undefined)
 	assert.deepEqual(calls, [{ start: 2, end: 4 }], '溢出补救晚一步就是失败')
 })

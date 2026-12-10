@@ -322,3 +322,59 @@ test('context-overflow 不判阈值、不推迟，直接整窗', async () => {
 	await engine.compactIfNeeded(agent, 'context-overflow', undefined)
 	assert.deepEqual(calls, [{ start: 2, end: 4 }], '溢出补救晚一步就是失败')
 })
+/** 造一份只收 pre-step 监听器的 context：其余服务沿用引擎里的桩。 */
+function budgetContextOf(engine) {
+	const handlers = []
+	const ctx = {
+		on: (event, handler) => { if (event === 'agent/pre-step') handlers.push(handler) },
+		llm: engine.ctx.llm,
+		tokenMeter: engine.ctx.tokenMeter
+	}
+	__test.registerBudgetContext(ctx, engine.config, { budgetContext: false, refreshMs: 60_000 })
+	return handlers[0]
+}
+
+/** 在临时 DSH_HOME 里跑一段用例，结束后恢复环境变量并删掉临时目录。 */
+async function withLedgerHome(body) {
+	const home = mkdtempSync(join(tmpdir(), 'dsh-budget-'))
+	const previous = process.env.DSH_HOME
+	process.env.DSH_HOME = home
+	try {
+		await body(home)
+	} finally {
+		if (previous === undefined) delete process.env.DSH_HOME
+		else process.env.DSH_HOME = previous
+		rmSync(home, { recursive: true, force: true })
+	}
+}
+
+/** 跑一次注入监听器，把 decision 里的消息拼成可断言的文本。 */
+async function injectOnce(engine, agent) {
+	const handler = budgetContextOf(engine)
+	const decision = await handler({ agent, signal: { aborted: false } }, async () => ({ kind: 'run', messages: [] }))
+	return decision.messages.map((message) => JSON.stringify(message)).join('\n')
+}
+
+test('到点先让一步：账本够新也推迟一次，提醒里给出 new_context', async () => {
+	await withLedgerHome(async () => {
+		const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
+		// 账本落在当前窗口（第 1 窗口）：ledgerGate 放行，旧逻辑会在这里直接换窗。
+		__test.writeLedger(agent.session, [{ task_id: 't1', title: 't', status: 'in_progress', text: 'x', seq: 3, ts: 1, window: 1, request_ref: 2 }])
+		const deferred = await engine.compactIfNeeded(agent, 'pressure', undefined)
+		assert.equal(deferred, null, '到点先让出一步')
+		assert.deepEqual(calls, [], '这一步不换窗')
+		const text = await injectOnce(engine, agent)
+		assert.match(text, /Context compaction is available now/, '到点提醒必须含换窗指令')
+		assert.match(text, /new_context/, '提醒必须指到 new_context 工具')
+	})
+})
+
+test('账本还不新时到点只催记账，不提换窗', async () => {
+	await withLedgerHome(async () => {
+		const { engine, agent } = resetProbeEngine({ atThreshold: true })
+		await engine.compactIfNeeded(agent, 'pressure', undefined)
+		const text = await injectOnce(engine, agent)
+		assert.match(text, /Put the current state into the task ledger now/, '空账本要先催记账')
+		assert.doesNotMatch(text, /new_context/, '账本残缺时不能催它换窗')
+	})
+})

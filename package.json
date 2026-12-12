@@ -1,6 +1,6 @@
 {
   "name": "dsh-compact-codex",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Codex 风格压缩后端：以可拆卸插件形式替换 dsh 的 ctx.compaction 服务，全局覆盖全部 agent preset。",
   "type": "module",
   "private": true,
@@ -32,19 +32,19 @@
       ]
     },
     "compatibility": {
-      "dsh": ">=0.2.3-alpha.2",
+      "dsh": ">=0.3.0-alpha.1",
       "dshReleases": {
-        "0.2.3-alpha.2": "compatible"
+        "0.3.0-alpha.1": "compatible"
       }
     }
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh": ">=0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-conversation": ">=0.2.3-alpha.2",
-    "@deepseek-ai/dsh-compaction-basic": ">=0.2.3-alpha.2",
-    "@deepseek-ai/dsh-llm": ">=0.2.3-alpha.2",
-    "@deepseek-ai/dsh-util-values": ">=0.2.3-alpha.2",
+    "@deepseek-ai/dsh": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-client-ui-conversation": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-compaction-basic": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-util-values": ">=0.3.0-alpha.1",
     "@deepseek-ai/schemastery": "^3.19.0"
   },
   "scripts": {

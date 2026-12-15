@@ -311,12 +311,47 @@ test('到点且账本为空时让出一步，交给压前提醒', async () => {
 	assert.deepEqual(calls, [])
 })
 
-test('让出一步之后，下一次步边界整窗替换到表面末尾', async () => {
+test('让出一步后，到了后续步骤仍停在 armed 才整窗兜底', async () => {
 	const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
 	await engine.compactIfNeeded(agent, 'pressure', undefined)
+	agent.session.seq += 1
 	const result = await engine.compactIfNeeded(agent, 'pressure', undefined)
 	assert.deepEqual(calls, [{ start: 2, end: 4 }], '系统头之后一直到末尾')
-	assert.ok(result !== null, '到点且账本已催过一次，这一步照压')
+	assert.ok(result !== null, '后续步骤仍停在 armed（提醒没送出去），这一步照压')
+})
+
+test('到点同一步里再次调用 compactIfNeeded 不再走整窗兜底，提醒照常注入', async () => {
+	await withLedgerHome(async () => {
+		const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
+		assert.equal(await engine.compactIfNeeded(agent, 'pressure', undefined), null, '第一次到点：让步')
+		assert.equal(await engine.compactIfNeeded(agent, 'pressure', undefined), null, '同一步再次到点：不再整窗')
+		assert.deepEqual(calls, [], '同一步内没有整窗')
+		const run = persistentInjector(engine)
+		const sent = await run(agent)
+		assert.match(sent, /本条指令由代码自动注入/, '提醒照常注入这一步')
+		assert.equal(__test.reminderCodeOf(agent.session), 'REMINDER_SENT', '提醒已发出')
+		// 同一份已 armed 的会话，若提醒始终没送出去、到了下一步仍停在 armed，才兜底整窗
+		const stale = resetProbeEngine({ atThreshold: true })
+		assert.equal(await stale.engine.compactIfNeeded(stale.agent, 'pressure', undefined), null, '到点先让步')
+		stale.agent.session.seq += 1
+		const result = await stale.engine.compactIfNeeded(stale.agent, 'pressure', undefined)
+		assert.ok(result !== null, '后续步骤仍 armed 时兜底整窗')
+		assert.deepEqual(stale.calls, [{ start: 2, end: 4 }], '整窗替换到表面末尾')
+	})
+})
+
+test('多个提醒监听器共用一份注入状态：同一步只注入一张提醒，未记账时由任一监听器续发', async () => {
+	await withLedgerHome(async () => {
+		const { engine, agent } = resetProbeEngine({ atThreshold: true })
+		const runA = persistentInjector(engine)
+		const runB = persistentInjector(engine)
+		assert.equal(await engine.compactIfNeeded(agent, 'pressure', undefined), null, '到点让步')
+		assert.match(await runA(agent), /本条指令由代码自动注入/, '第一个监听器注入提醒')
+		assert.equal(await runB(agent), '', '第二个监听器同一步不重复注入')
+		agent.session.seq += 1
+		assert.match(await runB(agent), /本条指令由代码自动注入/, '后续步骤未记账，由第二个监听器继续重发')
+		assert.equal(await runA(agent), '', '同一步内第一个监听器不再重复')
+	})
 })
 
 test('context-overflow 不判阈值、不推迟，直接整窗', async () => {

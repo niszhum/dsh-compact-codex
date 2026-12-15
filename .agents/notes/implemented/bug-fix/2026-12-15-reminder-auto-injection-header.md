@@ -41,6 +41,15 @@ Status: implemented
 - 客户端压前说明与时间线节点 03/04 文案、README、docs/how-it-works.md 同步为「账本没新增时每步重发，开始记账后不再发送」。
 - 测试 55 项全过；红绿 2 组：未记账不重发 → 4 项失败；记账后仍发送 → 3 项失败；恢复后 55/55。
 
+## 后续：同一步二次到点误走整窗兜底（分支会话 turn 38）
+
+团长给出分支会话 `session-db47e96c-35ab-4b2f-a4f2-1c6fec32da5b` 报「还是没提醒就换窗」。日志实证：turn 38（23:41:26 起）step 1/2/3 的 provider 用量为 446,986 → 448,038 → 450,796，23:42:09 step 3 结束即越过阈值 450,000；23:42:10 紧接着 `compaction/start`（seq 12852）→ 交接信息（12853）→ `compaction/end`（12855），`step/start`（12856）排在压缩之后。整个 turn 38 无一条 `compact-codex:reminder` 注入、无 `ledger_append` / `new_context`、无 prune / retry / 错误 / 模型切换。到点那一步是 step 4 的 `pre-step`，首次到点本应让步并注入提醒；唯一不先发提醒就 `resetWindow` 的路径是「`armed` 还没发提醒就**再次**到点 → 整窗兜底」。当时没有新步骤、工具调用或报错，能在同一瞬间再判一次到点的只剩同一步内 `compactIfNeeded` 被跑了两遍（重入或同模块的多个引擎实例各自响应同一个 `pre-step`）：第一遍刚置 `armed`，第二遍见 `armed` 就整窗，外层 `pre-step` 来不及注入。
+
+- `compactIfNeeded` 让步时记 `armedAtSeq.set(session, session.seq)`；压力路径看到 `armed` 且 `armedAtSeq === session.seq` 时直接 `return null`，不整窗；到了后续步骤（`seq` 已变）仍停在 `armed` 才 `resetWindow` 兜底。`summarize()` 换窗后清掉 `armedAtSeq`。
+- 提醒注入状态从 `registerBudgetContext` 闭包私有的 `stateBySession` 提为模块级 `injectionStates`（与 `deferredPressure` 同样跨引擎实例共享）：同一步只注入一张提醒，未记账时由任一监听器续发，账本条数基准也只有一份。
+- 离线测试 57 项全过（新增「到点同一步里再次调用 compactIfNeeded 不再走整窗兜底，提醒照常注入」与「多个提醒监听器共用一份注入状态：同一步只注入一张提醒，未记账时由任一监听器续发」；旧「让出一步之后下一次步边界整窗」改成先 `session.seq += 1` 再兜底）。红绿 2 组：去掉同一步 `armedAtSeq` 守卫 → 1 项失败；把 `injectionStates` 退回闭包私有 → 1 项失败；恢复后 57/57。
+- docs/how-it-works.md、README 同步：`armed` 记让步时的 seq、同一步不再兜底、注入状态模块级共享。
+
 ## 后果
 
 - 离线测试 55 项全过（新增状态码流转断言：发出前无码、注入即 `REMINDER_SENT`、同一步重入仍是 `REMINDER_SENT`、下一步账本未新增 → `REMINDER_UNANSWERED`、记账后 → `LEDGER_READY`、连续未换窗保持同码不重复打日志；红绿 2 组：不报 `REMINDER_UNANSWERED` → 1 项失败，去掉同一步去重 → 1 项失败，恢复后全绿）。

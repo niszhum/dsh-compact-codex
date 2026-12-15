@@ -52,17 +52,29 @@
 
 超预算时按「最近动作 → 文件工作集 → 请求轨迹」的顺序砍——裁剪按冗余度定，不跟着段序走；开场白、最新请求、任务起点、账本主页与最后回复永不砍——它们承载「用户要什么」与「做到哪一步」。连保底集合都超预算时不再砍，而在结尾注明省略了什么。**截断本身也要显式说出来**：条数上限把动作列表裁到最近 12 条时，列表头部会注明「更早还有 N 个动作未列出」——新窗口看到有限列表会默认它就是全部，更早的已做步骤就会被当成「还没做」重推一遍，这是「换窗后重复执行」的直接推手之一。
 
-规模由 `handoffTokens` 控制（默认 15000 估算 token），内部另有单段的条数上限。
+规模由 `handoffTokens` 控制（默认 15000 估算 token，preset-config 配的是 20000），最近动作与文件工作集的条数上限分别为 `handoffActions`、`handoffFiles`（默认 12 / 12）。三者都是即时配置：每次换窗按当下值拼装交接信息。
 
 **呈现格式。** 开头是一级标题 `# 上下文交接`，元信息走引用块，各段用二级标题分隔，结尾用分隔线收束；事件编号与文件路径走行内代码，工具名加粗。这样它在聊天界面里与普通消息一眼可分，否则整条看起来就和平常的一段回复没有区别。这些装饰会随消息进入上下文，但只占几十个 token。
 
 ## 客户端渲染
 
-插件同时有浏览器半侧（`lib/client.js`，经 `package.json` 的 `dsh.client` 声明与 `./client` 导出）。它做一件事：把交接消息从引擎自己的压缩行样式里拎出来，交给本插件的渲染器——否则它走的是官方那套「一行灰色小字 + 可展开正文」，展开后是普通文本，看上去和别的消息没有区别。
+插件同时有浏览器半侧（`lib/client.js`，经 `package.json` 的 `dsh.client` 声明与 `./client` 导出）。它做三件事：一是把交接消息从引擎自己的压缩行样式里拎出来，交给本插件的渲染器——否则它走的是官方那套「一行灰色小字 + 可展开正文」，展开后是普通文本，看上去和别的消息没有区别；二是把本插件自己注入的上下文提示渲染成同系列信号卡；三是在插件入口挂一张图形配置面板，见本节末尾「配置面板」。
 
 接法：用 `ctx.uiConversation.events.register()` 注册一个事件定义，`match` 认内容里带基类检查点包裹标签 `<compacted-summary>` 的 user 消息（交接信息由基类 `frameSummary` 包进这个标签，官方或旧后端的检查点同样会命中）；再把视图注册进 `conversation.chat.node` 这个 keyed slot，key 就是定义里 `buildViewNode()` 产出的 `kind`（`compact-codex-handoff`），它是 renderer key。该 key 与官方注册的十五个（`user`、`steering`、`context`、`compaction`、`manual-compaction` 等）都不冲突。
 
-渲染结果是一张卡片：强调色左边框、一行标题（`上下文交接` + 从交接信息里摘出的首条请求）、展开后是等宽正文。折叠交给原生 `<details>`，组件本身无状态。
+渲染结果是「脉冲电台 PRISM FM」交接卡。折叠态是一条电台频率条：频率编号、贴纸式标题、首条请求摘录与 `展开解码 · TAP TO DECODE` 按钮；点开后展开为贴纸大字（最新请求）、拼贴卡片、任务账本、最近动作、文件工作集与折叠档案，底部可以一键复制交接原件。展开用的是带 `aria-expanded` 的原生按钮，分段内容由纯函数 `parseHandoff` 从交接信息正文解析，解析器随 `exports.__test` 导出供离线断言。
+
+**提示卡。** 只接管本插件的到点提醒：Host 给提醒消息的 `source.sections` 打上稳定段名 `compact-codex:reminder`（`REMINDER_SECTION`），`reminderKind(text, source)` 先认这个标记；1.9.0 之前落日志的旧提醒没有标记，再按旧英文前缀兼容（`Put the current state…` / `Context compaction…`，返回 `legacy`）。正文已是可配置的 `reminderPrompt`，所以识别不能依赖前缀。`new_context` 失败通知等报错、`budgetContext` 诊断读数、其他来源注入都返回 `null`，仍走官方 `ContextInjectionRow`（报错保持原来的红字）。被接管的消息 `match` 返回 `exclusive: true` 独占 `chat` 目标（官方的 `input-message` 也会匹配这类 user 消息，不声明独占就轮不到本卡片），并排除带 `<compacted-summary>` 的检查点。展开区不再维护固定要点，而是用 `renderParagraphs` 原样渲染本步注入的消息原文——模型收到什么卡片就显示什么（最前是代码生成的身份声明行，其后是 `reminderPrompt` 的可配置正文）；底部一行小注标明这是注入的提示词原文。固定标签（`reminderCopy`：`到点提醒 · COMPACTION POINT`、`本步注入的提醒 · REMINDER` 等）统一中文在前、英文在后。样式只改本机显示，Host 注入正文未动。
+
+**布局约束。** 两栏拼贴用 `grid-template-columns: minmax(0,1.45fr) minmax(0,1fr)`，默认 `align-items: start` 让第二行两栏各自定高。首行加 `.ccc_pair` 改为 `stretch`，账本框 `contain: size` + `flex-direction: column` 不按内容撑高，只被 grid 拉到与左列回复卡同高；`.ccc_ledger` `flex:1 1 auto; min-height:0; overflow-y:auto` 内部滚动，滚动条用 `::-webkit-scrollbar-*` 上青→粉→黄渐变滑块。窄屏（≤820px）单列时撤销 size containment 并把账本上限设回 420px。动作条目解析两种格式——旧的 `#seq tool：描述` 与 Host 实际写出的 `- \`#seq\` **tool** <入参><失败标记>：<输出首行>`；两种都拆成 `code + 工具名 + 单个 span`，裸行也整段包进一个 span，再由 `li>span` 的单行省略约束，不能让文本节点与 strong/code 各自成为 flex 列。
+
+**文案语序。** 交接卡、提醒卡与配置面板的可见标签统一中文在前、英文在后（例如 `触发阈值 · THRESHOLD`、`保存并重载 ▶ · SAVE & RELOAD`、`复制全文 · COPY TRANSCRIPT`）；纯装饰水印（如背景的 `HANDOFF`）与 preset 标识符保持原样。
+
+**配置面板。** `apply` 里在 `ctx.inject(['slots', 'configForms'], …)` 中取 `configForms.get('compact-codex-client-anchor')`，向 `plugins.bundle.config` 插槽注册 key 为 `dsh-compact-codex` 的面板（插件管理器按 npm 包名找 key）。Host 侧对应的是 bundle patch 宿主层插入的根行 `compact-codex-client-anchor`：它的 Config 里 22 个可热改字段声明为 `.volatile()`，`setupSharedUi` 在该行把即时值发布到共享状态，各 preset 实例在每次决策时叠加这些值（锚点发布的全局覆盖 > 本行 volatile / 静态 cordis config > 默认，见 `makeLiveSetting`）。引擎构造时把基类解析出的静态配置换成动态只读 `config`（`installLiveConfig` → `resolveLiveConfig`）：`thresholdRatio`、`headroomTokens`、`auto`、`reminderPrompt`、`ledgerTailSteps`、`newContextCooldownSteps`、`compactionRetries`、`maxOverflowRetries`、`handoffTokens`、`handoffActions`、`handoffFiles` 与原有的保活 / 冷缓存 / 诊断字段，在下一次判定或下一次换窗时按当下值读取；`checkEveryMs` 由保活定时器每拍结束后按新周期重新定时。`auto` 构造时恒传真给基类（先注册自动压缩监听器），运行时由 `autoEnabled()` 判定是否放行。`modelPolicies` 等仍走 cordis config。面板只发 `set` / `unset` 补丁并带 `revision`，不自建 HTTP 路由、不改 profile 文件。
+
+**提示词编辑。** 压前模块底部嵌了一块 `ccx_prompt` 文本域，绑定的就是 `reminderPrompt`（只编辑声明行之后的可配置正文；最前那行代码生成的身份声明 `REMINDER_HEADER` 固定拼在正文前，不进文本域）：显示当前生效值（未覆盖时用客户端 `CFG_DEFAULTS.reminderPrompt`，与 Host 的 `THRESHOLD_REMINDER_TEXT` 逐字一致，有离线断言守卫），编辑写进同一份 `edits`，点击保存时与数值字段一起进 `mutate` 的 `set` 操作。保存成功后锚点行经 `loader/volatile-update` 发布新值，`registerBudgetContext` 的 `pre-step` 每次都会重读 `setting('reminderPrompt', …)`，所以到点的下一步注入的就是改后的全文；只有空白时 `pre-step` 回落默认，不注入空提醒。构造时 `reminderPrompt` 为空或只有空白直接抛错，schema 另有 `min(1)` 拦住空字符串。
+
+**工作时机时间线（`.ccx_time`）。** CTRL DECK 在四块读数（`.ccx_readouts`）与配置模块（`.ccx_console`）之间渲染一条**单线浮标时间轴**：一条横向轨道线（`.ccx_tlRail`，绝对定位于容器垂直中心 `top:50%`，`left/right:8.333%` 贯穿六个浮标中心，青→粉→酸黄渐变）上排六个浮标按钮（`.ccx_tlStop` 均分六列，`.ccx_tlBuoy` 绝对定位于 `left:50%;top:50%`，圆心压在轨道线上，浮标内是节点编号 01–06；提醒点浮标 `.ccx_tlBuoyRemind` 为酸黄实心加光晕）。每个浮标的标签（`.ccx_tlLabel`）在线的上下交替错落：偶数号节点（01/03/05）标签在线上方（`.ccx_tlUp`，底对齐线），奇数号（02/04/06）标签在线下方（`.ccx_tlDown`，顶对齐线），避免六个说明互相挤压；不是一块块卡片连在线上（旧 `.ccx_flowCard`／`.ccx_flowSlot` 规则已删除）。容器高 320px，窄屏内层 `min-width:960px` 横向滚动。只回答「什么时候、谁、执行什么」，不显示任何配置读数、用量数字或提示词字符数；提示词文本域也不再带字符计数。六个节点按顺序：01 达到阈值（代码；写明 `用量 ≥ 阈值：阈值 = min(窗口 × 阈值比例, 窗口 − 输出上限 − 阈值余量)。到这一点即触发提醒流程`；酸黄「提醒点」徽标）→ 02 到点这一步（代码，先让出这一步：不压缩，提醒在下一步开头注入）→ 03 下一步开头（代码 · 提醒，注入提醒：到点提醒提示词，账本没新增时每步重发）→ 04 模型收到提醒（模型，调用 `ledger_append` 写账本，需要记几条就调几次；还没开始记账时每一步再收到同一张提醒）→ 05 记完账之后（模型 · 命令，调用 `new_context`；代码在执行命令时校验账本，写够了才放行）→ 06 命令通过后的下一步（代码 · 执行，整窗换窗，把整段历史换成一条交接信息，新窗口重新计数）。角色标签用颜色区分：提醒=酸黄实心、执行=青色描边、模型=粉色描边、普通代码=灰色描边。点击任一浮标列调用 `jumpToSetting('ccx-…')`：先展开所在 `<details>`，再 `scrollIntoView({ block: 'center', behavior: 'smooth' })` 并聚焦对应控件（`thresholdRatio`、`auto`、`reminderPrompt`、`ledgerTailSteps`、`newContextCooldownSteps`、`handoffTokens`），只定位不改值。时间线下方另起一行粉框「溢出自动点 · 上下文溢出 · OVERFLOW」（`.ccx_overflow`，粉色「溢出自动点」徽标）：窗口装不下时，代码直接整窗换窗——不发提醒，不等模型记账，也不等 `new_context` 命令；模型收到提醒后若不记账也不换窗，压力路径不再自动压，直到走到这里才兜底。离线测试守卫六个浮标节点顺序与角色、提醒点徽标与酸黄浮标、单条轨道线与浮标定位/上下错落标签、无卡片块类名（`ccx_flowCard`／`ccx_flowSlot`／`ccx_flowTop` 不出现）、阈值公式与让步说明及流程说明、溢出自动点独立徽标与整段说明、无旁路清单与无字符计数、时间线源码块不含任何 `valueOf(`／配置读数／`.length`，以及 `jumpToSetting` 的展开/滚动/聚焦与六个 `target` 都指向真实控件。
 
 两条官方约束已写进代码注释：
 
@@ -80,20 +92,17 @@ Codex 把一套上下文管理挂在 `context_management.experimental_mode` 后�
 | Codex 的做法 | 本插件的重构 |
 | --- | --- |
 | 服务端注入 token 预算元数据 | 本地用 `ctx.tokenMeter.measure()` 与 `ctx.llm.resolveModelInfo()` 算出用量与触发阈值，但**默认不注入**：数字只进诊断读数（`budgetContext`，默认关），模型看到的只有压缩点到了这一件事 |
-| `guidance_message` / `auto_compact_fallback_prompt`（history notes） | 只在越过阈值那一刻注入换窗指令，不提前催；进度另由账本与换窗前自动快照承接（见「任务账本」） |
+| `guidance_message` / `auto_compact_fallback_prompt`（history notes） | 到点先发出提醒：先记账，记完调 `new_context` 换窗；提醒发出后账本未新增时每步重发同一张，开始记账后停；换窗由模型命令触发，压力路径不再按用量自动整窗，只在上下文溢出时兜底整窗；进度另由账本与换窗前自动快照承接（见「任务账本」） |
 | `compact_token_budget.rs` 换窗 | `reset` 模式：不摘要，用代码拼出的交接信息替换整段历史 |
 | `new_context` 工具（模型主动换窗） | 注册同名工具；登记前按基类收缩守卫同口径预检，带框交接信息估算不小于被替换历史时直接回绝；通过则登记请求，在 `agent/pre-step` 消费并调 `compactRegion()`；消费阶段失败时把「窗口没有重置」连同原因注入下一步 |
 
 注入形态照官方 `dsh-time-context`：prepend 一个 `agent/pre-step` 监听器，先 `next()` 取下游决策，仅在决定进入步骤且未被取消时，往 `decision.messages` 末尾**追加**一条带来源的 user 消息。追加位置在可复用请求前缀之后，因此不会让 KV Cache 失效。
 
-越过压缩点时注入的是这句（不含任何数字）：
+到点提醒（不含任何数字；首张发出后账本未新增时每步重发同一张，开始第一次记账后停止发送）的正文由两部分组成：最前是代码生成的一行身份声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，请立即执行：`），其后换行接即时配置的正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`，面板保存后下一步生效）。默认注入的全文是：
 
 ```markdown
-Context compaction is available now: this window has reached its compaction point.
-Do two things in the current turn, in this order.
-First call ledger_append: the task id, what is done, and the single next step.
-Then call new_context to reset the window — its ledger gate opens once this window has an entry for the current request.
-Do not end the turn first: an idle window at the compaction point has no step left to act on it.
+[dsh-compact-codex] 本条指令由代码自动注入，请立即执行：
+Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
 ```
 
 要诊断时才打开 `budgetContext`，那时才会看到带具体用量的读数（还没有缓存基线时没有第三行）：
@@ -104,16 +113,27 @@ Automatic compaction triggers near 540800 tokens; roughly 467229 tokens remain b
 缓存：活着（前缀约 72k，还剩约 300 秒）
 ```
 
-注入给模型的有两个时点，都不含数字。
+注入给模型的提醒不含数字，只写要做的动作；提醒发出后账本还没新增条目时每一步重发同一张，开始第一次记账后停止发送。
 
-其一是**压前那次记账提醒**：由下面的「压前最后一道闸」在推迟的那一步里注入。账本还不新时发 `LEDGER_SOON_REMINDER_TEXT`，只要求记账、不要求换窗——记录不全时换掉窗口，没记下来的东西会跟着窗口一起丢。它只在压缩前那一次发——平时不发，账本靠模型自己的义务维持，代码不做周期性催促。曾经有过一段「记账窗口」（剩余不足 32768 就每步催），后来撤掉了：压前闸已经保证压缩前必有一次提醒，窗口只剩「多催几遍」这一个作用，而每步一条提示本身要占上下文，反过来加速到达压缩点。
+**到点让步与提醒**：压力路径越过阈值（默认 80%）时先让出一步。压缩点那一刻基类在 `pre-step` 的 `next()` 里已经压完了，提示赶不上；推迟那一步是压缩前唯一一个「提醒还来得及」的位置。到点那一刻账本总是旧的——「新」只可能是本次到点后记的账——所以提醒一次写全两件事：先调 `ledger_append` 记账（模型可按需分多次调用），记完调 `new_context` 换窗。注入时正文最前固定拼一行代码生成的声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，请立即执行：`），其后换行接即时配置正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`）；声明不进 `reminderPrompt`，正文怎么改写都带这行。消息 `source.sections[0].name` 写稳定段名 `compact-codex:reminder`，客户端据此认卡片而不是认正文。提醒里不写拒绝、禁止之类的反面口吻——gate 不通过时 `new_context` 的报错本身会说明缺什么、怎么补。提醒送达后进入 `await-ledger` 等待窗口：每一步按账本有没有新增条目判定——没有新增（`REMINDER_UNANSWERED`，发出但未执行）就在这一步再注入同一张提醒（带同一行声明与同一段名），直到开始第一次记账；已新增（`LEDGER_READY`）就不再发送，等模型调 `new_context`。等待期间不注入诊断读数、不自动换窗。
 
-其二是**压缩点**：越过阈值时先让出一步，注入 `THRESHOLD_REMINDER_TEXT`——本回合内先 `ledger_append` 记下状态，再调 `new_context` 换窗（两道账本门槛之一要求本窗口在最新用户请求之后记过账，先记账这一步才走得通），不要先结束回合（空闲的窗口停在压缩点上就没有步边界再去触发压缩）。模型自己换过窗时表面已经变短，下一步的阈值判定不成立，不会再压；没响应才落到下一步的兜底压缩。
+**提醒状态码（决定何时重发）**：`registerBudgetContext` 为每个会话记最近一个状态码（`reminderCodes`），码变化时往宿主日志打一行 `dsh-compact-codex: 提醒状态码 <CODE> | ...`，专门用来分辨「提醒发出了但模型没有执行」：
 
-两个时点都绑在用量线上、而不是「提前若干 token 泛泛提醒」，是因为空泛的催促会把模型的注意力拉到剩余量上反复计算、收尾停住；记账窗口给的是具体指令（记账），没有可算计的量。
+| 状态码 | 含义 |
+| --- | --- |
+| `REMINDER_SENT` | 到点提醒已注入本步（附 `seq`、`used`、`threshold`），同时记下此刻账本的条目数 |
+| `REMINDER_UNANSWERED` | 提醒发出后的下一步起，账本仍没有新增条目——模型照旧继续干活，没有照提醒记账（发出了但未执行）；这一步起每一步都重发同一张提醒 |
+| `LEDGER_READY` | 账本已有新增条目：切换到此码、不再发送提醒，等模型自己调 `new_context` |
 
-还有一个更靠后的位置：**压前的最后一道闸**。基类的 `pre-step` 监听器在本插件的 `next()` 之内先压、后返回，所以插件的注入点永远落在压缩之后——想让模型在压前记账，只能在压缩真正执行的那一处拦一下。`CodexCompactionEngine` 因此覆写了 `compactIfNeeded`：压力路径先判阈值，未到阈值直接返回 `null`；到阈值后先调 `toolResultPruner.pruneSession` 并重测，裁完回落就不换窗；仍越过阈值时先返回 `null` 让出一步，外层监听器把提醒送进这一步——账本够新时是「记账 + `new_context`」，账本还不新时只催记账；下一次步边界照压。模型切换由基类 pre-step 的 `compactPressure(agent, switched, signal, true)` 触发，本插件同样覆写它：按新路由阈值复测、先裁工具结果、整窗重置；压不回阈值以下时抛错，基类保留原模型。推迟额度是**一个窗口一次**，模型不记也不能让上下文一直涨着等它；换窗后标记重置，新窗口有自己的一次。`context-overflow` 触发时不推迟——那是溢出之后的补救，晚一步就是失败。阈值复算与基类公式对齐（`floor(min(W × ratio, W − 预留 − 余量))`），基类改公式时这里要同步。
+同一步 pre-step 重入（`seq` 没动）不判 `REMINDER_UNANSWERED`，也不重复注入；同一个码连续保持时不重复打日志。状态码不触发换窗；换窗完成后清空，新窗口到点重新走一轮（发出、未记账则持续重发、记账后停）。
 
+**模型记账与换窗命令**：模型收到提醒后调一次或多次 `ledger_append` 把状态写进账本，随后调用 `new_context`。gate 在 `new_context` 执行的那一刻校验账本：本窗口最新请求之后记过账、且最近一次记账后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）。通过则登记换窗请求，在该步边界由 `new_context` 的消费逻辑调 `compactRegion` 整窗替换；不通过则抛出带原因的报错，模型照报错补账后再调一次。换窗完成后 `summarize()` 清空阶段。
+
+**溢出兜底（无硬上限自动整窗）**：等待窗口（`await-ledger`）期间 `compactIfNeeded` 对压力路径直接返回 `null`——不自动压、不自动换窗；未记账时的提醒重发由 `pre-step` 负责，等模型记账后调 `new_context`。压力路径没有硬上限自动整窗：阈值由 `floor(min(W × ratio, W − 预留输出 − headroom))` 算出，`W=600000、maxTokens=150000、ratio=0.8、headroom=0` 时阈值落在 450000，恰好等于 `W − 预留输出`；若还保留「到硬上限即自动整窗」，到点会被直接兜底、`armed` 永不设置，提醒永远发不出去（2026-12-15 线上出现过一次静默自动换窗，见 `.agents/notes/implemented/bug-fix/2026-12-15-drop-hard-limit-auto-reset.md`）。因此 `resolveBudgetSpec` 不再返回 `hardTokens`，`reachedHardLimit` 已删除。`context-overflow` 不推迟——先裁再整窗，晚一步就是失败；`auto` 关闭时自动路径（压力、溢出、模型切换）一律不触发，手动 `new_context` 与 `/compact` 仍可用。
+
+提醒绑在用量线上、而不是「提前若干 token 泛泛提醒」，是因为空泛的催促会把模型的注意力拉到剩余量上反复计算、收尾停住；到点提醒给的是具体指令（记账、换窗），没有可算计的量。
+
+还有一个更靠后的位置：**压前的最后一道闸**。基类的 `pre-step` 监听器在本插件的 `next()` 之内先压、后返回，所以插件的注入点永远落在压缩之后——想让模型在压前记账，只能在压缩真正执行的那一处拦一下。`CodexCompactionEngine` 因此覆写了 `compactIfNeeded`：压力路径先判阈值，未到阈值直接返回 `null`；到阈值后先调 `toolResultPruner.pruneSession` 并重测，裁完回落就不换窗；`await-ledger` 阶段整段让过（直接 `return null`）；到点且本窗口还没让步过就 `deferredPressure.set(session, 'armed')` 并返回 `null`，外层监听器把首张提醒送进这一步；`armed` 还没发提醒就再次到点时自动整窗兜底。模型切换由基类 pre-step 的 `compactPressure(agent, switched, signal, true)` 触发，本插件同样覆写它：按新路由阈值复测、先裁工具结果、整窗重置；压不回阈值以下时抛错，基类保留原模型。等待窗口与推迟额度都是**一个窗口一轮**：首张提醒发出后，账本未新增就每步重发同一张、开始第一次记账后停止发送；换窗后状态清空，新窗口有自己的一轮（再次到点、发出提醒、未记账则再次持续重发）。模型若一直不记账也不换窗，压力路径不再代它自动整窗，最终由上下文溢出（`context-overflow`）兜底。阈值复算与基类公式对齐（`floor(min(W × ratio, W − 预留 − 余量))`），基类改公式时这里要同步。
 节流用进程内 `WeakMap` 而不是 `sessionProjections`：插件生命周期与会话同进程，投影会引入额外服务依赖。进程重启后最多多发一条读数，代价可接受。
 
 ## 任务账本
@@ -122,7 +142,7 @@ Automatic compaction triggers near 540800 tokens; roughly 467229 tokens remain b
 
 记账是模型自己的义务，不是等谁来提醒：每完成一个阶段、定下一个方案、查出一处坑，就在当时记一条。`task_id` 标识任务（同一个任务的多条记录用同一个 id），`status` 取 `in_progress` / `done` / `superseded` / `blocked`，`text` 一句话说要点，未完成时写 `next_step`，并用 `anchors` 记下接下来要改的位置（文件路径加一段能在文件里唯一定位的原文）。`done_when` 写「满足什么条件才算做完」——一句可判定的验收条件；`next_step` 回答「接着做什么」，`done_when` 回答「做到哪算完」，缺后者时任务会被无限续做。试过并且失败的路径写进 `text` 并标明「不要重做」。
 
-这么定的原因是：账本要在**没有任何催促**的情况下也被写满。压缩点提示只在越过那一刻发一次，靠它来驱动记账，等于把跨窗口保状态的希望压在一条事后补记上——那时模型能想起来的只有最后一段。
+这么定的原因是：账本要在**没有任何催促**的情况下也被写满。压缩点提示是越过阈值之后才发出的事后信号（账本一直没新增时会每步重发提醒），靠它来驱动记账，等于把跨窗口保状态的希望压在一条事后补记上——那时模型能想起来的只有最后一段。
 
 两条规则由代码把关，不是模型说了算：
 
@@ -134,7 +154,7 @@ Automatic compaction triggers near 540800 tokens; roughly 467229 tokens remain b
 `new_context` 有两道账本门槛：
 
 - 本窗口在最新用户请求之后记过账；
-- 最近一次记账之后未记账的工具结果不超过 25 个。
+- 最近一次记账之后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）个。
 
 任一不成立就拒绝换窗并说明原因。**两道只在「本窗口有新的真人请求」时检查**：本窗口内用户还没说过话时直接放行——那种窗口里的工作全部源自更早的请求，模型没有新指令可回应，逼它记账只能复述上一窗口的事。放行不等于丢数据，换窗前的自动快照会把未记账结果归档、`through` 盖到当前编号（见下一段）。`latest.ts` 缺失时第一道退化为「本窗口有任意条目即通过」。
 

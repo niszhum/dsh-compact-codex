@@ -1,6 +1,7 @@
 # Agent Note: 到点先让出一步，让模型自己记账并换窗
 
-Status: implemented
+Status: superseded
+Superseded by: 2026-12-15-three-stage-pre-compaction-reminders.md
 
 ## 问题
 

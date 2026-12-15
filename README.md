@@ -10,7 +10,7 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 
 - **零摘要换窗**：完全不调模型，检查点是代码拼出的交接信息，按时间倒序排：最新请求（原话）、上一轮助手回复、账本主页、最近的动作、文件工作集、更早的请求轨迹、任务起点（首个请求原话）。换窗与账本读写这类自指动作不进动作段——新窗口会把「上一步刚换过窗」读成待办，接着再换一次。
 - **编号可回查**：交接信息里的 `#编号` 是会话事件的 `seq`，用 `history` 工具按编号读原文，包括被压缩遮蔽的部分——不需要另存历史副本。
-- **任务账本**：跨窗口保留意图与下一步。标 `done` 必须给出真实成功的工具结果编号，锚点必须能在文件里唯一定位，两条规则由代码把关。一个任务的记录按字数预算从新往旧取，不按条数砍——最旧的那条常常最关键（数据源定稿、硬约束、踩过的坑），而前一次换窗已经把正文遮掉了，丢了就再也找不回来。
+- **任务账本**：跨窗口保留意图与下一步。标 `done` 必须给出真实成功的工具结果编号，锚点必须能在文件里唯一定位，两条规则由代码把关，并写进工具描述、默认提醒正文与交接信息的账本段。一个任务的记录按字数预算从新往旧取，不按条数砍——最旧的那条常常最关键（数据源定稿、硬约束、踩过的坑），而前一次换窗已经把正文遮掉了，丢了就再也找不回来。
 - **换窗前自动快照**：压力换窗与冷缓存换窗发生时模型往往来不及记账，插件会先由代码把未记账的工具结果归档成一条快照（`through` 盖到当前历史编号），账本时间线由此与交接信息对齐——新窗口不会拿过时的「进行中」记录重推已完成的步骤。摘要只写工具名加参数，记账与换窗这类自指动作不归档。
 - **到点提醒与换窗命令闸门**：越过阈值（默认 80%）时压力路径先让出一步，并发出一张提醒——正文由一行代码生成的自动注入身份声明（`REMINDER_HEADER`，固定为 `[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`）加即时配置的提醒正文组成；可配置部分默认取 `THRESHOLD_REMINDER_TEXT`，可在 CTRL DECK 的「到点提醒提示词」里改写（`reminderPrompt`，保存后下一步生效），声明不随它变化。提醒只写要做的事：先调 `ledger_append` 记账（可按需分多次），记完调 `new_context` 换窗；消息来源带稳定段名 `compact-codex:reminder`，客户端据此识别提醒卡，不依赖可编辑的正文前缀。提醒送达后进入 `await-ledger` 等待窗口：账本还没新增条目时每一步都重发同一张提醒（发出但未执行，状态码 `REMINDER_UNANSWERED`），开始第一次记账后切到 `LEDGER_READY`、不再发送；等待期间不自动换窗，也不注入诊断读数。gate 在 `new_context` 命令执行时校验账本：本窗口最新请求之后记过账，且最近一次记账后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）；不通过时 `new_context` 抛错说明缺什么账、模型补账后再调，通过则登记请求并在下一步整窗替换。压力路径不再按用量自动整窗：提醒送达后等模型自己记账、自己调 `new_context`；只有上下文溢出（`context-overflow`）才由代码兜底整窗。`auto` 关掉后压力、溢出、模型切换都不再自动换窗（手动 `new_context` 与 `/compact` 仍可用）。提醒是否被执行的观察状态码写在宿主日志里（`dsh-compact-codex: 提醒状态码 <CODE> | ...`）：`REMINDER_SENT` 提醒已注入本步（附 seq、used、threshold，并记下此刻账本条目数）；`REMINDER_UNANSWERED` 提醒发出后的下一步起账本仍没有新增条目，即模型照旧继续干活、没有照提醒记账（发出了但没执行），这一步起每步都重发同一张提醒；`LEDGER_READY` 账本已新增、不再发送提醒、等模型自己调 `new_context`。同一步 pre-step 重入（seq 没动）不算未执行、不重复注入，也不会被同一步的再次到点判定带去整窗（`armed` 记着让步时的 seq）；同一个码连续不重复刷日志；状态码只记录与触发重发，不触发换窗。新窗口重新到点后重新走一轮（发出、未记账则持续重发、记账后停）。
 - **提示时点**：平时不注入任何 token 数字——流程提醒（记账 / 换窗）都不含数字；带具体用量的读数是可选诊断（`budgetContext`），默认关闭，提醒阶段内也不发读数。
@@ -101,11 +101,11 @@ link 指向仓库本体，模块解析走仓库自己的 `node_modules`；pnpm �
 
 重启 dsh 后，对话里默认不会出现任何预算数字：整套压缩对模型是隐形的，直到越过阈值（默认 80%）那一刻。
 
-越过压缩点时，收到一张提醒（不含数字；只说要做的两件事：记账、换窗）。默认文案开头写明这是必须立即执行的宿主流程步骤、优先于本轮其他要求（含只读 / 不修改限制），`ledger_append` 只写任务账本、`new_context` 只换窗；注入的消息最前还固定拼一行代码生成的身份声明（`REMINDER_HEADER`，不进 `reminderPrompt` 配置）：`[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`；其后换行接可配置正文。`reminderPrompt` 未覆盖或留空时用下面的默认正文，在面板里改写后下一步注入的就是声明行加改后的正文。默认注入的全文是：
+越过压缩点时，收到一张提醒（不含数字；只说要做的两件事：记账、换窗）。默认文案开头写明这是必须立即执行的宿主流程步骤、优先于本轮其他要求（含只读 / 不修改限制），`ledger_append` 只写任务账本、`new_context` 只换窗；默认正文还直接写明记账硬规则：锚点用绝对路径与文件里只出现一次的原文、单条 text 最多 1500 字符、`done` 的 evidence 必须是成功 `tool/result` 的编号（不是 step 或 compaction 编号）；注入的消息最前还固定拼一行代码生成的身份声明（`REMINDER_HEADER`，不进 `reminderPrompt` 配置）：`[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`；其后换行接可配置正文。`reminderPrompt` 未覆盖或留空时用下面的默认正文，在面板里改写后下一步注入的就是声明行加改后的正文。默认注入的全文是：
 
 ```markdown
 [dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：
-Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
+Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Ledger format: anchors use absolute paths and a snippet that appears exactly once in that file; one text is at most 1500 characters; status done requires evidence = the #seq of a successful tool/result (not a step or compaction id). Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
 ```
 
 流程：
@@ -124,8 +124,8 @@ Mandatory and immediate: this host-injected step takes priority over all other i
 | 工具 | 说明 |
 | --- | --- |
 | `new_context` | 模型主动请求换窗。调用只登记请求，在下一个步边界消费并执行换窗；环境状态不受影响。窗口刚重置过、还空着时直接拒绝并说明，避免补做上一个窗口没做完的动作；上下文还不够大（带框交接信息估算不小于将被替换的历史）时直接回绝并说明，不登记请求；消费阶段若仍失败，会把「窗口没有重置」连同原因送进下一步 |
-| `ledger_append` | 向任务账本追加一条记录。这是模型自己的义务、不是等提醒——完成一个阶段就记一条。`task_id` 标识任务，`status` 取 `in_progress` / `done` / `superseded` / `blocked`，未完成时写 `next_step`（接着做什么）、`done_when`（做到哪算完）与 `anchors` |
-| `ledger_read` | 读任务账本。`view` 取 `home`（概览）/ `current`（当前窗口）/ `search`（按词搜索） |
+| `ledger_append` | 向任务账本追加一条记录。这是模型自己的义务、不是等提醒——完成一个阶段就记一条。`task_id` 标识任务，`status` 取 `in_progress` / `done` / `superseded` / `blocked`，未完成时写 `next_step`（接着做什么）、`done_when`（做到哪算完）与 `anchors`。硬规则：`anchors` 用绝对路径 + 文件里逐字出现且只出现一次的原文（`note` 可选）；标 `done` 的 `evidence` 必须是成功 `tool/result` 的编号（不能是 step / compaction 编号）；`text` 最多 1500 字符、`title` 200、`done_when` 400。这些规则同时写进默认提醒正文和交接信息的账本段 |
+| `ledger_read` | 读任务账本。`view` 取 `home`（默认，跨窗口的账本总览：进行中 / 受阻的任务与它们的下一步、完成判据——刚换完窗口时用它）/ `current`（只列本窗口里新记的条目，刚换窗还没记账时为空）/ `search`（按词搜索） |
 | `history` | 检索或读取历史。`action` 为 `search`（按词、角色、工具名、路径、窗口过滤）或 `read`（按编号读原文，`field: "input"` 读那次调用的完整参数） |
 
 `new_context` 有两道账本门槛：本窗口在最新用户请求之后记过账，且最近一次记账之后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）个。两道只在「本窗口有新的真人请求」时检查，其余情况由换窗前的自动快照兜底——那种窗口里的工作都源自更早的请求，逼模型记账只能复述上一窗口的事。账本还空着时不拦。刚换过窗的冷却步数为 `newContextCooldownSteps`（默认 120 个会话事件编号），冷却内直接回一句说明而不抛错。
@@ -147,7 +147,7 @@ Mandatory and immediate: this host-injected step takes priority over all other i
 - 根行把即时值发布到共享状态，四份 preset 各自的实例在每次决策时把这些值叠在自己的 cordis config 之上——保存即对全部 preset 生效，不重建引擎、不重启。引擎的 `config` 是动态只读属性：阈值、余量、重试、`auto`、交接预算、保活与冷缓存参数都在下一次判定/下一次换窗时按当下值读取。
 - 「恢复默认」对已覆盖的字段发 `unset`；保存走 `mutate(ops, revision)`，被更高层覆盖或未过校验时面板会显示拒绝原因。
 - 仍走 cordis config、面板不改的只有：`modelPolicies`（按路由覆盖的数组，命中的路由优先于全局即时值）、`style`（固定 `reset`），以及在 reset 模式下不生效的 `retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel`、`maxTokens`。
-- 1.7.0 把配置面从 10 个扩展到 22 个 volatile 字段并接入动态 `config`；1.8.0 曾把到点提醒改为只注入一张、不再重发并去掉 `windowReminderMax`（面板 21 项）；1.9.0 新增 `reminderPrompt`（到点提醒提示词可配置、下一步热生效），面板 22 项，界面与提示卡可见文案统一中文在前、英文在后；去掉硬上限自动整窗——压力路径到点只发提醒，等模型自己换窗，只有上下文溢出才兜底整窗；CTRL DECK 增加「工作时机 · WORK TIMELINE」六步时间线（单线浮标、提醒点与溢出自动点分开标出）；到点提醒正文最前固定拼一行代码生成的身份声明；等待窗口账本未新增时每步重发同一张提醒，开始第一次记账后停止发送，并新增 `REMINDER_SENT` / `REMINDER_UNANSWERED` / `LEDGER_READY` 提醒状态码（写入宿主日志）；修复到点同一步被重复判到点时绕过提醒直接整窗的兜底缺陷：`armed` 记让步时的会话 seq，同一步再次到点不再整窗，只有后续步骤仍停在 `armed` 才兜底；提醒注入状态改模块级共享（同一步只注入一张，未记账时的每步重发按共享状态判定）。从旧版本升级后需要重启一次 dsh 让新的 host 模块与 settings schema 载入；之后的面板保存都不需要重启。
+- 1.7.0 把配置面从 10 个扩展到 22 个 volatile 字段并接入动态 `config`；1.8.0 曾把到点提醒改为只注入一张、不再重发并去掉 `windowReminderMax`（面板 21 项）；1.9.0 新增 `reminderPrompt`（到点提醒提示词可配置、下一步热生效），面板 22 项，界面与提示卡可见文案统一中文在前、英文在后；去掉硬上限自动整窗——压力路径到点只发提醒，等模型自己换窗，只有上下文溢出才兜底整窗；CTRL DECK 增加「工作时机 · WORK TIMELINE」六步时间线（单线浮标、提醒点与溢出自动点分开标出）；到点提醒正文最前固定拼一行代码生成的身份声明；等待窗口账本未新增时每步重发同一张提醒，开始第一次记账后停止发送，并新增 `REMINDER_SENT` / `REMINDER_UNANSWERED` / `LEDGER_READY` 提醒状态码（写入宿主日志）；修复到点同一步被重复判到点时绕过提醒直接整窗的兜底缺陷：`armed` 记让步时的会话 seq，同一步再次到点不再整窗，只有后续步骤仍停在 `armed` 才兜底；提醒注入状态改模块级共享（同一步只注入一张，未记账时的每步重发按共享状态判定）；1.9.1 把记账硬规则写进工具描述、默认提醒正文与交接信息的账本段（锚点绝对路径与唯一原文、单条 `text` 最多 1500 字符、`done` 的 `evidence` 取成功 `tool/result` 编号），`anchors.note` 对齐为可选，`ledger_read` 描述写明 `home` 是跨窗口总览、`current` 刚换窗还没记账时为空；硬校验不变。从旧版本升级后需要重启一次 dsh 让新的 host 模块与 settings schema 载入；之后的面板保存都不需要重启。
 
 ### cordis config
 

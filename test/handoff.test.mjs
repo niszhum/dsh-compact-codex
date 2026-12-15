@@ -75,6 +75,19 @@ test('换窗后任务起点仍在交接信息里', () => {
 	assert.ok(handoff.includes('不要改动调用方签名'), '验收要求必须出现')
 })
 
+test('交接信息的账本段先给出记账硬规则，账本为空时不附规则句', () => {
+	const { session } = buildSession()
+	const withLedger = __test.assembleHandoff(session, { ...options, ledger: '当前是第 2 个窗口。\n\n## 进行中 / 受阻的任务\n- **t1**：任务（进行中）' })
+	assert.ok(withLedger.includes(__test.LEDGER_FORMAT_RULES), '有账本时附上记账规则')
+	assert.ok(withLedger.indexOf(__test.LEDGER_FORMAT_RULES) < withLedger.indexOf('## 进行中 / 受阻的任务'), '规则句排在账本主页之前')
+	assert.match(__test.LEDGER_FORMAT_RULES, /anchors use absolute paths/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /exactly once in that file/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /at most 1500 characters/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /successful tool\/result/)
+	const withoutLedger = __test.assembleHandoff(session, options)
+	assert.ok(!withoutLedger.includes(__test.LEDGER_FORMAT_RULES), '账本为空时不附无主的规则句')
+})
+
 test('请求轨迹列出全部请求，而不是最近三条', () => {
 	const { session } = buildSession()
 	const handoff = __test.assembleHandoff(session, options)
@@ -840,6 +853,21 @@ test('ledger_read 的 current 只返回当前窗口条目，描述里没有不�
 	})
 })
 
+test('账本工具描述补齐记账硬规则与 ledger_read 视图口径，anchors.note 可选', () => {
+	const registered = []
+	const ctx = { on() {}, inject: (_services, cb) => cb({ tools: { register: (tool) => registered.push(tool) } }) }
+	__test.registerLedgerTools(ctx)
+	const append = registered.find((t) => t.name === 'ledger_append')
+	const read = registered.find((t) => t.name === 'ledger_read')
+	for (const rule of ['绝对路径', '逐字出现且只出现一次', '最多 1500 字符', '成功的 tool/result', '最多 400 字符', 'note 可选']) {
+		assert.ok(append.description.includes(rule), 'ledger_append 描述缺规则：' + rule)
+	}
+	assert.deepEqual(append.parameters.properties.anchors.items.required, ['path', 'match'], 'anchors.note 与校验函数一致按可选处理')
+	assert.match(read.description, /跨窗口的账本总览/)
+	assert.match(read.description, /刚换窗还没记账时为空/)
+	assert.doesNotMatch(read.description, /archive/)
+})
+
 test('保活定时器随插件 fiber 释放，running 的回合里不插请求', async () => {
 	const session = scriptedSession('keepalive-ticker')
 	session.push('turn/start', { turn: 1 })
@@ -1217,7 +1245,7 @@ test('客户端配置面板：22 个即时字段都有控件，提示词文本�
 	assert.ok(source.includes("h('div', { className: 'ccx_readouts' }, readoutRatio, readoutTtl, readoutFloor, readoutKeep)"), '读数扩为四块：阈值 / TTL / 下限 / 保活预算')
 	assert.ok(source.includes("h('div', { className: 'ccx_console' }, preMod, coldMod, floorMod, keepMod, auxMod)"), '压前与换窗模块排在控制台首位')
 	assert.ok(!source.includes('不在此页') && !source.includes('modelPolicies'), '面板不写管不到的字段与不生效的字段')
-	assert.ok(source.includes('压缩引擎 v1.9.0'))
+	assert.ok(source.includes('压缩引擎 v1.9.1'))
 	assert.ok(source.indexOf("var ratioPct = Math.round(valueOf('thresholdRatio') * 100)") < source.indexOf("var readoutRatio = h('div'"), '读数用到的比例值必须在读数构造之前求值，var 提升不能让它变成 undefined')
 	assert.ok(source.includes("className: 'ccx_mod ccx_modWarn ccx_modWide'"), '保活模块横跨整行，控制台各行为满宽')
 	assert.ok(source.includes("h('label', { htmlFor: 'ccx-reminderPrompt' }, '到点提醒提示词 · REMINDER PROMPT'"), '提示词有中文在前的字段标签')
@@ -1404,8 +1432,8 @@ test('客户端配置面板：工作时机时间线只讲清哪一步提醒、�
 	}
 })
 
-test('默认提醒提示词逐字为给定的四句纯动作英文，且不含压缩状态播报', () => {
-	const expected = 'Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.'
+test('默认提醒提示词逐字为给定的纯动作英文并含记账硬规则，且不含压缩状态播报', () => {
+	const expected = 'Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Ledger format: anchors use absolute paths and a snippet that appears exactly once in that file; one text is at most 1500 characters; status done requires evidence = the #seq of a successful tool/result (not a step or compaction id). Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.'
 	assert.equal(__test.THRESHOLD_REMINDER_TEXT, expected, 'Host 默认文案逐字一致')
 	const t = loadClientModule().__test
 	assert.equal(t.CFG_DEFAULTS.reminderPrompt, expected, '客户端默认文案逐字一致')

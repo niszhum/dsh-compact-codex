@@ -1,6 +1,6 @@
 {
   "name": "dsh-compact-codex",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Codex 风格压缩后端：以可拆卸插件形式替换 dsh 的 ctx.compaction 服务，全局覆盖全部 agent preset。",
   "type": "module",
   "private": true,
@@ -17,6 +17,9 @@
     "cordis.patch.yml",
     "README.md",
     "docs",
+    "preview-handoff.png",
+    "preview-handoff.html",
+    "preset-config.json",
     "sync-presets.mjs",
     "LICENSE"
   ],
@@ -30,13 +33,10 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
-    },
-    "compatibility": {
-      "dsh": ">=0.3.0-alpha.1",
-      "dshReleases": {
-        "0.3.0-alpha.1": "compatible"
-      }
     }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-alpha.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",

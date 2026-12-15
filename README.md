@@ -26,7 +26,7 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 
 ## 环境要求
 
-- dsh ≥ 0.3.0-alpha.1（`dsh.compatibility` 与 `peerDependencies` 都按这个下限声明，低于它会被 dsh 判为不兼容并禁用）
+- dsh ≥ 0.3.0-alpha.1（`engines.dsh` 优先决定兼容性，`peerDependencies` 同样按这个下限声明，低于它会被 dsh 判为不兼容并禁用）
 - Node.js ≥ 22.5.0（随 dsh 的要求）
 - pnpm（`dsh plugin` 安装依赖时用，桌面版自带）
 - git（从 git 地址安装时用；仓库已在本地则不必）
@@ -61,7 +61,7 @@ link 指向仓库本体，模块解析走仓库自己的 `node_modules`；pnpm �
 
 **其二，`pnpm install` 后重启 dsh。**
 
-`cordis.patch.yml` 是从官方 preset 生成的，已随包提供；dsh 升级后要重跑 `node ./sync-presets.mjs` 再重启——新版本可能改 preset 声明，patch 要跟着重生成。
+`cordis.patch.yml` 是从官方 preset 生成的，已随包提供；dsh 升级后要重跑 `node ./sync-presets.mjs` 再重启——新版本可能改 preset 声明，patch 要跟着重生成。脚本要读官方 `@deepseek-ai/dsh-web-app/presets`（本包的 `node_modules` 联接或 `DSH_CHECKOUT`）与本目录的 `preset-config.json`，只在 link 开发仓库里跑得起来；tgz / git 安装的副本没有这些目录，需要换新版本时请在有联接的仓库里重新生成并提交 `cordis.patch.yml`。
 
 `link:` 方式额外需要把 dsh 运行时的包联接进仓库（见上一节）；`file:` 与 git 方式由 `peerDependencies` 解析，不需要。
 
@@ -91,12 +91,14 @@ Do not end the turn first: an idle window at the compaction point has no step le
 
 | 工具 | 说明 |
 | --- | --- |
-| `new_context` | 模型主动请求换窗。调用只登记请求，在下一个步边界消费并执行换窗；环境状态不受影响。窗口刚重置过、还空着时直接拒绝并说明，避免补做上一个窗口没做完的动作 |
+| `new_context` | 模型主动请求换窗。调用只登记请求，在下一个步边界消费并执行换窗；环境状态不受影响。窗口刚重置过、还空着时直接拒绝并说明，避免补做上一个窗口没做完的动作；上下文还不够大（带框交接信息估算不小于将被替换的历史）时直接回绝并说明，不登记请求；消费阶段若仍失败，会把「窗口没有重置」连同原因送进下一步 |
 | `ledger_append` | 向任务账本追加一条记录。这是模型自己的义务、不是等提醒——完成一个阶段就记一条。`task_id` 标识任务，`status` 取 `in_progress` / `done` / `superseded` / `blocked`，未完成时写 `next_step`（接着做什么）、`done_when`（做到哪算完）与 `anchors` |
 | `ledger_read` | 读任务账本。`view` 取 `home`（概览）/ `current`（当前窗口）/ `search`（按词搜索） |
 | `history` | 检索或读取历史。`action` 为 `search`（按词、角色、工具名、路径、窗口过滤）或 `read`（按编号读原文，`field: "input"` 读那次调用的完整参数） |
 
 `new_context` 有两道账本门槛：本窗口在最新用户请求之后记过账，且最近一次记账之后未记账的工具结果不超过 25 个。两道只在「本窗口有新的真人请求」时检查，其余情况由换窗前的自动快照兜底——那种窗口里的工作都源自更早的请求，逼模型记账只能复述上一窗口的事。账本还空着时不拦。
+
+门槛之后还有一道收缩预检：按基类同一口径估算带框交接信息与将被替换历史的 token，交接信息不更小时直接返回说明、不登记请求（基类的收缩守卫在消费阶段会拒绝这种换窗，先给模型一句「将换窗」只会让它误以为已经换过）。万一消费阶段仍失败（例如预检之后账本快照让交接信息变长），失败原因会作为一条来源为 `compact-codex` 的消息注入下一步，明示「窗口没有重置」。带 `error` 的失败 `compaction/end` 不算换窗：它不计入窗口号、冷却与账本覆盖边界。
 
 ## 配置
 
@@ -149,7 +151,7 @@ Do not end the turn first: an idle window at the compaction point has no step le
 | --- | --- |
 | `sync-presets.mjs` | 从官方 bundle 的 preset 生成 `cordis.patch.yml`，只替换压缩后端的模块名 |
 
-dsh 升级后重跑一次即可重新对齐：
+dsh 升级后在 link 开发仓库（或设置了 `DSH_CHECKOUT` 的环境）里重跑一次即可重新对齐：
 
 ```powershell
 cd <repo>

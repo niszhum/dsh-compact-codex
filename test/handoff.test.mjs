@@ -9,6 +9,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CodexCompactionEngine, __test } from '../lib/index.js'
 import { appendAutoSnapshot, renderHome, stampEntry, tasksOf, validateAppend } from '../lib/ledger.js'
+import { initialCacheState, noteActivity, noteUsage } from '../lib/cache.js'
+import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -377,4 +379,406 @@ test('账本还不新时到点只催记账，不提换窗', async () => {
 		assert.match(text, /Put the current state into the task ledger now/, '空账本要先催记账')
 		assert.doesNotMatch(text, /new_context/, '账本残缺时不能催它换窗')
 	})
+})
+
+/** 造一个带完整事件日志与表面替换语义的假会话（seq 取下一个事件编号，同真实 Session）。 */
+function scriptedSession(id) {
+	const log = []
+	const surface = { nodes: [], replaceGeneration: 0 }
+	const session = {
+		id,
+		log,
+		surface,
+		get seq() { return log.length },
+		eventAt: (seq) => log[seq],
+		snapshotEvents: () => [...log],
+		requestHeader: () => ({ config: { provider: 'p', model: 'm', maxTokens: 1000 } }),
+		deriveEventMessage: (event) => {
+			if (event.type === 'system/message') return { role: 'system', content: event.data.content }
+			if (event.type === 'assistant/message') return { role: 'assistant', content: event.data.message.content }
+			if (event.type === 'tool/result') return { role: 'tool', content: event.data.message.content }
+			return { role: 'user', content: event.data?.content ?? [{ type: 'text', text: '' }] }
+		},
+		push: (type, data) => {
+			const event = { type, seq: log.length, time: 1000 + log.length, data }
+			log.push(event)
+			if (type === 'system/message' || type === 'user/message' || type === 'assistant/message') surface.nodes.push(event.seq)
+			return event
+		},
+		append: (type, data, opts) => {
+			const event = { type, seq: log.length, time: 1000 + log.length, data }
+			if (opts?.surfaceOp) event.surfaceOp = opts.surfaceOp
+			log.push(event)
+			if (opts?.surfaceOp?.op === 'replace') {
+				const i = surface.nodes.indexOf(opts.surfaceOp.startSeq)
+				const j = surface.nodes.indexOf(opts.surfaceOp.endSeq)
+				surface.nodes.splice(i, j - i + 1, event.seq)
+				surface.replaceGeneration += 1
+			}
+			return event
+		}
+	}
+	return session
+}
+
+/** 用宿主 tokenMeter 的估价口径造计量器：measure 的节点取自会话表面。 */
+function heuristicMeter() {
+	return {
+		measure(session) {
+			const nodes = session.surface.nodes.map((seq) => {
+				const tokens = estimateMessage(session.deriveEventMessage(session.eventAt(seq)))
+				return { seq, tokens, heuristicTokens: tokens }
+			})
+			return { nodes, totalTokens: nodes.reduce((total, node) => total + node.tokens, 0) }
+		},
+		estimateMessage: (message) => estimateMessage(message)
+	}
+}
+
+/** 只有 sys、一条请求、一条回复的小会话。 */
+function smallResetSession(id) {
+	const s = scriptedSession(id)
+	s.push('turn/start', { turn: 1 })
+	s.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+	s.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '帮我改一下 README 里的错别字。' }] })
+	s.push('assistant/message', { message: { content: [{ type: 'text', text: '好的，我已经修正了两处错别字。' }] } })
+	return s
+}
+
+/** 上下文足够大的会话：60 条与真人请求无关的填充消息。 */
+function bigResetSession(id) {
+	const s = scriptedSession(id)
+	s.push('turn/start', { turn: 1 })
+	s.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+	s.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '把整个模块重构并补齐测试。' }] })
+	const filler = '这是一段用于撑大上下文的普通填充文本，它不属于真人请求。'.repeat(40)
+	for (let i = 0; i < 30; i += 1) {
+		s.push('user/message', { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: filler }] })
+		s.push('assistant/message', { message: { content: [{ type: 'text', text: filler }] } })
+	}
+	s.push('assistant/message', { message: { content: [{ type: 'text', text: '重构完成，测试全绿。' }] } })
+	return s
+}
+
+/** 给 new_context 用的最小注册台：收集工具与 pre-step 监听。 */
+function newContextHarness(engine, ctxExtra) {
+	const registered = []
+	const handlers = []
+	const ctx = {
+		on: (event, handler) => { handlers.push({ event, handler }) },
+		inject: (_services, cb) => cb({ tools: { register: (tool) => registered.push(tool) } }),
+		...ctxExtra
+	}
+	__test.registerNewContextTool(ctx, engine)
+	return {
+		tool: registered.find((t) => t.name === 'new_context'),
+		preStep: handlers.find((h) => h.event === 'agent/pre-step').handler
+	}
+}
+
+test('缓存活动时间只由真实响应刷新：用量观测不碰 lastActivityAt 与空闲预算', () => {
+	const state = initialCacheState()
+	state.idleKeepalives = 2
+	state.consecutiveFailures = 1
+	noteUsage(state, { inputTokens: 100, cacheReadTokens: 5000, cacheWriteTokens: 0 }, 500, 500)
+	assert.equal(state.lastActivityAt, null, '只有用量观测不算一次活动')
+	assert.equal(state.cachedPrefixTokens, 5000)
+	assert.equal(state.calibration.ratio, 5100 / 500)
+	assert.equal(state.idleKeepalives, 2, '观测不重置空闲预算')
+	noteActivity(state, 1234)
+	assert.equal(state.lastActivityAt, 1234)
+	assert.equal(state.idleKeepalives, 0)
+	assert.equal(state.consecutiveFailures, 0)
+})
+
+test('空闲超过缓存 TTL 后，完整 pre-step 链触发冷缓存换窗（观察者不再刷新活动时间）', async () => {
+	await withLedgerHome(async () => {
+		const session = smallResetSession('cold-switch-probe')
+		const agent = { session, status: 'idle' }
+		const preHandlers = []
+		const sessionHandlers = []
+		const disposers = []
+		const compactArgs = []
+		const ctx = {
+			on(event, handler, opts) {
+				if (event === 'agent/pre-step') {
+					if (opts?.prepend) preHandlers.unshift(handler)
+					else preHandlers.push(handler)
+				} else if (event === 'session/event') {
+					sessionHandlers.push(handler)
+				}
+			},
+			effect(fn) {
+				const dispose = fn()
+				if (typeof dispose === 'function') disposers.push(dispose)
+				return dispose
+			},
+			tokenMeter: {
+				measure: () => ({
+					baseline: { kind: 'usage', usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 150000, cacheWriteTokens: 0 } },
+					totalTokens: 160000
+				})
+			},
+			llm: {}
+		}
+		__test.registerCacheKeeper(ctx, { compactRegion: async (...args) => { compactArgs.push(args) } }, {
+			keepalive: true, cacheTtlMs: 3_600_000, keepaliveAfterMs: 3_120_000, minCacheReadTokens: 40_000,
+			idleKeepaliveBudget: 3, maxConsecutiveFailures: 2, coldSwitch: true, coldMinTokens: 100_000, checkEveryMs: 3_600_000
+		})
+		const runPreStep = () => {
+			const dispatch = (index) => index >= preHandlers.length
+				? Promise.resolve({ kind: 'enter', messages: [] })
+				: preHandlers[index]({ agent, signal: { aborted: false } }, () => dispatch(index + 1))
+			return dispatch(0)
+		}
+		const realNow = Date.now
+		let now = 1_700_000_000_000
+		Date.now = () => now
+		try {
+			await runPreStep()
+			assert.equal(__test.cacheStates.get(session).lastActivityAt, null, 'pre-step 里的用量观测不能把旧 usage 当成刚刚活跃')
+			for (const handler of sessionHandlers) handler(session, { type: 'assistant/message' })
+			assert.equal(__test.cacheStates.get(session).lastActivityAt, now, '真实模型响应落盘才算一次活动')
+			await runPreStep()
+			assert.equal(compactArgs.length, 0, '缓存还热时不该换窗')
+			now += 2 * 3600 * 1000
+			await runPreStep()
+			assert.equal(compactArgs.length, 1, '空闲 2 小时后第一步应当冷缓存换窗')
+			assert.deepEqual([compactArgs[0][0], compactArgs[0][1]], [session.surface.nodes[1], session.surface.nodes[session.surface.nodes.length - 1]], '整窗：第一个非系统节点到末尾')
+		} finally {
+			Date.now = realNow
+			for (const dispose of disposers) dispose()
+		}
+	})
+})
+
+test('小窗口里 new_context 不先报成功：预检不通过直接回绝，不登记请求', async () => {
+	await withLedgerHome(async () => {
+		const session = smallResetSession('nc-small')
+		const engine = Object.create(CodexCompactionEngine.prototype)
+		engine.handoffOptions = { maxTokens: 20_000, actions: 12, files: 12 }
+		let calls = 0
+		engine.compactRegion = async () => { calls += 1 }
+		const { tool, preStep } = newContextHarness(engine, { tokenMeter: heuristicMeter() })
+		const agent = { session, options: {} }
+		const result = await tool.execute({}, { agent })
+		assert.doesNotMatch(result.detail, /will start/, '不能先给一句会换窗的成功文案')
+		assert.match(result.detail, /NOT reset/)
+		await preStep({ agent }, async () => ({ kind: 'enter', messages: [] }))
+		assert.equal(calls, 0, '预检回绝后 pre-step 不能消费到任何登记')
+	})
+})
+
+test('大窗口里 new_context 正常登记，pre-step 整窗换窗', async () => {
+	await withLedgerHome(async () => {
+		const session = bigResetSession('nc-big')
+		const engine = Object.create(CodexCompactionEngine.prototype)
+		engine.handoffOptions = { maxTokens: 20_000, actions: 12, files: 12 }
+		const calls = []
+		engine.compactRegion = async (start, end) => { calls.push({ start, end }) }
+		const { tool, preStep } = newContextHarness(engine, { tokenMeter: heuristicMeter() })
+		const agent = { session, options: {} }
+		const result = await tool.execute({}, { agent })
+		assert.match(result.detail, /will start/)
+		await preStep({ agent }, async () => ({ kind: 'enter', messages: [] }))
+		assert.deepEqual(calls, [{ start: session.surface.nodes[1], end: session.surface.nodes[session.surface.nodes.length - 1] }])
+	})
+})
+
+test('new_context 消费阶段失败时，把「窗口没有重置」注入下一步', async () => {
+	await withLedgerHome(async () => {
+		const { session } = snapshotSession()
+		const engine = { compactRegion: async () => { throw new Error('summary is not smaller than the shadowed content (9 >= 3)') } }
+		const { tool, preStep } = newContextHarness(engine)
+		const agent = { session, options: {} }
+		const result = await tool.execute({}, { agent })
+		assert.match(result.detail, /will start/)
+		const errors = []
+		const original = console.error
+		console.error = (...args) => errors.push(args.join(' '))
+		let decision
+		try {
+			decision = await preStep({ agent }, async () => ({ kind: 'enter', messages: [{ role: 'user', content: [] }] }))
+		} finally {
+			console.error = original
+		}
+		assert.equal(errors.length, 1)
+		assert.equal(decision.messages.length, 2, '原有消息保留，再追加一条失败告知')
+		const text = JSON.stringify(decision.messages[1])
+		assert.match(text, /new_context failed/)
+		assert.match(text, /NOT reset/)
+		assert.match(text, /summary is not smaller/)
+	})
+})
+
+test('带 error 的 compaction/end 不算换窗：窗口号、冷却与历史窗口都不前进', () => {
+	const failed = scriptedSession('failed-compaction')
+	failed.push('turn/start', { turn: 1 })
+	failed.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+	failed.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '第一句' }] })
+	failed.push('compaction/end', { compactionId: 'c1', error: 'summary is not smaller than the shadowed content' })
+	failed.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '第二句' }] })
+	assert.equal(__test.sessionDigestOf(failed).compactions, 0)
+	assert.equal(__test.sessionDigestOf(failed).lastCompactionSeq, 0)
+	assert.equal(__test.windowOf(failed), 1)
+	const users = __test.historyRowsOf(failed).filter((row) => row.role === 'user')
+	assert.deepEqual(users.map((row) => row.window), [1, 1], '失败尝试不能把后一句划进第 2 个窗口')
+	failed.push('compaction/end', { compactionId: 'c2' })
+	failed.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '第三句' }] })
+	assert.equal(__test.sessionDigestOf(failed).compactions, 1)
+	assert.equal(__test.windowOf(failed), 2)
+	const later = __test.historyRowsOf(failed).filter((row) => row.role === 'user')
+	assert.deepEqual(later.map((row) => row.window), [1, 1, 2])
+})
+
+test('模型切换的 compactPressure 走整窗重置，不保留 retainTokens 尾段', async () => {
+	const session = scriptedSession('model-switch-probe')
+	session.push('turn/start', { turn: 1 })
+	session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+	session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] })
+	const chunk = '填充文本'.repeat(600)
+	for (let i = 0; i < 40; i += 1) {
+		session.push('user/message', { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: chunk }] })
+		session.push('assistant/message', { message: { content: [{ type: 'text', text: chunk }] } })
+	}
+	let shrunk = false
+	const baseMeter = heuristicMeter()
+	const meter = {
+		measure: (s, header) => {
+			const m = baseMeter.measure(s)
+			return shrunk ? { ...m, totalTokens: 1000 } : { ...m, totalTokens: 100_000 }
+		},
+		estimateMessage: baseMeter.estimateMessage
+	}
+	const engine = Object.create(CodexCompactionEngine.prototype)
+	const calls = []
+	engine.ctx = {
+		tokenMeter: meter,
+		llm: { resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 1000 }) },
+		get: () => undefined
+	}
+	engine.config = { thresholdRatio: 0.8, headroomTokens: 0, retainRatio: 0.16, compactionRetries: 1, modelPolicies: [] }
+	engine.compactRegion = async (start, end) => { calls.push({ start, end }); shrunk = true; return { shadowedSeqs: [start] } }
+	const result = await engine.compactPressure({ session, options: {} }, { config: { provider: 'p2', model: 'm2', maxTokens: 1000 } }, new AbortController().signal, true)
+	assert.ok(result !== null)
+	assert.deepEqual(calls, [{ start: 2, end: session.surface.nodes[session.surface.nodes.length - 1] }], '从第一个非系统节点一直到表面末尾')
+})
+
+test('到阈值后先裁工具结果：裁完回落就不推迟也不换窗；溢出路径先裁再整窗', async () => {
+	const pressure = resetProbeEngine({ atThreshold: true })
+	const state = { at: true, pruned: 0 }
+	pressure.engine.reachedThreshold = async () => state.at
+	pressure.engine.ctx.get = (name) => name === 'toolResultPruner'
+		? { pruneSession: () => { state.pruned += 1; state.at = false } }
+		: undefined
+	const first = await pressure.engine.compactIfNeeded(pressure.agent, 'pressure', undefined)
+	assert.equal(first, null)
+	assert.equal(state.pruned, 1)
+	assert.deepEqual(pressure.calls, [], '裁完读数回落到阈值以下，不该重置')
+	const overflow = resetProbeEngine({ atThreshold: false })
+	let overflowPruned = 0
+	overflow.engine.ctx.get = (name) => name === 'toolResultPruner' ? { pruneSession: () => { overflowPruned += 1 } } : undefined
+	await overflow.engine.compactIfNeeded(overflow.agent, 'context-overflow', undefined)
+	assert.equal(overflowPruned, 1, '溢出路径先裁')
+	assert.deepEqual(overflow.calls, [{ start: 2, end: 4 }], '再整窗')
+})
+
+test('ledger_read 的 current 只返回当前窗口条目，描述里没有不存在的 archive 视图', async () => {
+	await withLedgerHome(async () => {
+		const session = scriptedSession('ledger-read-current')
+		session.push('turn/start', { turn: 1 })
+		session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+		session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '做' }] })
+		session.push('compaction/end', { compactionId: 'c1' })
+		session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '接着做' }] })
+		__test.writeLedger(session, [
+			{ task_id: 'old', title: '上一窗任务', status: 'in_progress', text: '旧窗口的记录', seq: 1, ts: 1, window: 1, request_ref: 0 },
+			{ task_id: 'now', title: '当前窗任务', status: 'in_progress', text: '当前窗口的记录', seq: 2, ts: 2, window: 2, request_ref: 0 }
+		])
+		const registered = []
+		const ctx = { on() {}, inject: (_services, cb) => cb({ tools: { register: (tool) => registered.push(tool) } }) }
+		__test.registerLedgerTools(ctx)
+		const tool = registered.find((t) => t.name === 'ledger_read')
+		assert.doesNotMatch(tool.description, /archive/)
+		const out = await tool.execute({ view: 'current' }, { agent: { session } })
+		assert.match(out.detail, /当前窗口的记录/)
+		assert.doesNotMatch(out.detail, /旧窗口的记录/, '上一窗口的条目不属于 current')
+	})
+})
+
+test('保活定时器随插件 fiber 释放，running 的回合里不插请求', async () => {
+	const session = scriptedSession('keepalive-ticker')
+	session.push('turn/start', { turn: 1 })
+	session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+	session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '做' }] })
+	session.deriveMessages = () => []
+	const agent = { session, status: 'idle' }
+	let streams = 0
+	const preHandlers = []
+	const sessionHandlers = []
+	const disposers = []
+	const ctx = {
+		on(event, handler, opts) {
+			if (event === 'agent/pre-step') {
+				if (opts?.prepend) preHandlers.unshift(handler)
+				else preHandlers.push(handler)
+			} else if (event === 'session/event') {
+				sessionHandlers.push(handler)
+			}
+		},
+		effect(fn) {
+			const dispose = fn()
+			if (typeof dispose === 'function') disposers.push(dispose)
+			return dispose
+		},
+		tokenMeter: {
+			measure: () => ({
+				baseline: { kind: 'usage', usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 150000, cacheWriteTokens: 0 } },
+				totalTokens: 160000
+			})
+		},
+		llm: { async *stream() { streams += 1; yield* [] } }
+	}
+	__test.registerCacheKeeper(ctx, { compactRegion: async () => ({}) }, {
+		keepalive: true, cacheTtlMs: 3_600_000, keepaliveAfterMs: 3_120_000, minCacheReadTokens: 40_000,
+		idleKeepaliveBudget: 5, maxConsecutiveFailures: 2, coldSwitch: true, coldMinTokens: 100_000, checkEveryMs: 15
+	})
+	const realNow = Date.now
+	const realError = console.error
+	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+	const until = async (predicate, timeout) => {
+		const deadline = realNow() + timeout
+		while (!predicate()) {
+			if (realNow() > deadline) return false
+			await wait(5)
+		}
+		return true
+	}
+	let now = 1_700_000_000_000
+	Date.now = () => now
+	console.error = () => {}
+	try {
+		assert.equal(disposers.length, 1, 'ticker 必须经 ctx.effect 登记释放')
+		const runPreStep = () => preHandlers.reduceRight(
+			(next, handler) => () => handler({ agent, signal: { aborted: false } }, next),
+			async () => ({ kind: 'enter', messages: [] })
+		)()
+		await runPreStep()
+		for (const handler of sessionHandlers) handler(session, { type: 'assistant/message' })
+		now += 55 * 60 * 1000
+		agent.status = 'running'
+		await wait(70)
+		assert.equal(streams, 0, 'running 的回合里 ticker 不能插保活请求')
+		agent.status = 'idle'
+		assert.ok(await until(() => streams >= 1, 1500), 'idle 且已到保活点应当发一次保活')
+		for (const dispose of disposers) dispose()
+		const afterDispose = streams
+		now += 55 * 60 * 1000
+		await wait(80)
+		assert.equal(streams, afterDispose, '清理后的 ticker 不能再发请求')
+	} finally {
+		Date.now = realNow
+		console.error = realError
+		for (const dispose of disposers) dispose()
+	}
 })

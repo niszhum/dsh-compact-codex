@@ -15,11 +15,11 @@
 
 ## 零摘要换窗
 
-插件继承 `dsh-compaction-basic` 的 `BasicCompactionEngine`，复用它的全部事务机制（日志锁、工具配对边界、压力触发、收缩校验），只覆盖基类公开的唯一子类钩子 `summarize()`。
+插件继承 `dsh-compaction-basic` 的 `BasicCompactionEngine`，复用它的全部事务机制（日志锁、工具配对边界、压力触发、收缩校验）。除 `summarize()` 外还覆写了 `compactIfNeeded()`、`compactPressure()` 与 `resetWindow()`：所有换窗入口都收口到整窗重置这一条路。
 
 `summarize()` 的实现是**不摘要**：照 Codex 的 token-budget 换窗（`codex-rs/core/src/compact_token_budget.rs`），完全不发起模型调用，直接以一条代码拼出的检查点替换被选中的那段历史。
 
-被替换的范围由本插件决定：压力压缩与 `context-overflow` 都从第一个非系统节点换到表面末尾，`new_context` 同样；`/compact` 走基类的区间选择，尾段预算传 0。四条路都不留 `retainTokens` 尾段，换完只剩系统头与交接信息。
+被替换的范围由本插件决定：压力压缩、`context-overflow`、模型切换（基类的 `compactPressure` 会按 `retainTokens` 留尾段，本插件覆写为整窗）与 `new_context` 都从第一个非系统节点换到表面末尾；`/compact` 走基类的区间选择，尾段预算传 0。所有路径都不留 `retainTokens` 尾段，换完只剩系统头与交接信息。到阈值后先让 `toolResultPruner` 裁可裁的工具结果并重测（与基类同序），裁完回落就不换窗。
 
 这个取舍解决两个问题：
 
@@ -60,7 +60,7 @@
 
 插件同时有浏览器半侧（`lib/client.js`，经 `package.json` 的 `dsh.client` 声明与 `./client` 导出）。它做一件事：把交接消息从引擎自己的压缩行样式里拎出来，交给本插件的渲染器——否则它走的是官方那套「一行灰色小字 + 可展开正文」，展开后是普通文本，看上去和别的消息没有区别。
 
-接法：用 `ctx.uiConversation.events.register()` 注册一个事件定义，`match` 只认内容以 `# 上下文交接` 开头的 user 消息；再把视图注册进 `conversation.chat.node` 这个 keyed slot，key 就是定义里 `buildViewNode()` 产出的 `kind`（`compact-codex-handoff`），它是 renderer key。该 key 与官方注册的十五个（`user`、`steering`、`context`、`compaction`、`manual-compaction` 等）都不冲突。
+接法：用 `ctx.uiConversation.events.register()` 注册一个事件定义，`match` 认内容里带基类检查点包裹标签 `<compacted-summary>` 的 user 消息（交接信息由基类 `frameSummary` 包进这个标签，官方或旧后端的检查点同样会命中）；再把视图注册进 `conversation.chat.node` 这个 keyed slot，key 就是定义里 `buildViewNode()` 产出的 `kind`（`compact-codex-handoff`），它是 renderer key。该 key 与官方注册的十五个（`user`、`steering`、`context`、`compaction`、`manual-compaction` 等）都不冲突。
 
 渲染结果是一张卡片：强调色左边框、一行标题（`上下文交接` + 从交接信息里摘出的首条请求）、展开后是等宽正文。折叠交给原生 `<details>`，组件本身无状态。
 
@@ -82,7 +82,7 @@ Codex 把一套上下文管理挂在 `context_management.experimental_mode` 后�
 | 服务端注入 token 预算元数据 | 本地用 `ctx.tokenMeter.measure()` 与 `ctx.llm.resolveModelInfo()` 算出用量与触发阈值，但**默认不注入**：数字只进诊断读数（`budgetContext`，默认关），模型看到的只有压缩点到了这一件事 |
 | `guidance_message` / `auto_compact_fallback_prompt`（history notes） | 只在越过阈值那一刻注入换窗指令，不提前催；进度另由账本与换窗前自动快照承接（见「任务账本」） |
 | `compact_token_budget.rs` 换窗 | `reset` 模式：不摘要，用代码拼出的交接信息替换整段历史 |
-| `new_context` 工具（模型主动换窗） | 注册同名工具；调用只登记请求，在 `agent/pre-step` 消费并调 `compactRegion()` |
+| `new_context` 工具（模型主动换窗） | 注册同名工具；登记前按基类收缩守卫同口径预检，带框交接信息估算不小于被替换历史时直接回绝；通过则登记请求，在 `agent/pre-step` 消费并调 `compactRegion()`；消费阶段失败时把「窗口没有重置」连同原因注入下一步 |
 
 注入形态照官方 `dsh-time-context`：prepend 一个 `agent/pre-step` 监听器，先 `next()` 取下游决策，仅在决定进入步骤且未被取消时，往 `decision.messages` 末尾**追加**一条带来源的 user 消息。追加位置在可复用请求前缀之后，因此不会让 KV Cache 失效。
 
@@ -112,7 +112,7 @@ Automatic compaction triggers near 540800 tokens; roughly 467229 tokens remain b
 
 两个时点都绑在用量线上、而不是「提前若干 token 泛泛提醒」，是因为空泛的催促会把模型的注意力拉到剩余量上反复计算、收尾停住；记账窗口给的是具体指令（记账），没有可算计的量。
 
-还有一个更靠后的位置：**压前的最后一道闸**。基类的 `pre-step` 监听器在本插件的 `next()` 之内先压、后返回，所以插件的注入点永远落在压缩之后——想让模型在压前记账，只能在压缩真正执行的那一处拦一下。`CodexCompactionEngine` 因此覆写了 `compactIfNeeded`：压力路径先判阈值，未到阈值直接返回 `null`；越过阈值时先返回 `null` 让出一步，外层监听器把提醒送进这一步——账本够新时是「记账 + `new_context`」，账本还不新时只催记账；下一次步边界照压。推迟额度是**一个窗口一次**，模型不记也不能让上下文一直涨着等它；换窗后标记重置，新窗口有自己的一次。`context-overflow` 触发时不推迟——那是溢出之后的补救，晚一步就是失败。阈值复算与基类公式对齐（`floor(min(W × ratio, W − 预留 − 余量))`），基类改公式时这里要同步。
+还有一个更靠后的位置：**压前的最后一道闸**。基类的 `pre-step` 监听器在本插件的 `next()` 之内先压、后返回，所以插件的注入点永远落在压缩之后——想让模型在压前记账，只能在压缩真正执行的那一处拦一下。`CodexCompactionEngine` 因此覆写了 `compactIfNeeded`：压力路径先判阈值，未到阈值直接返回 `null`；到阈值后先调 `toolResultPruner.pruneSession` 并重测，裁完回落就不换窗；仍越过阈值时先返回 `null` 让出一步，外层监听器把提醒送进这一步——账本够新时是「记账 + `new_context`」，账本还不新时只催记账；下一次步边界照压。模型切换由基类 pre-step 的 `compactPressure(agent, switched, signal, true)` 触发，本插件同样覆写它：按新路由阈值复测、先裁工具结果、整窗重置；压不回阈值以下时抛错，基类保留原模型。推迟额度是**一个窗口一次**，模型不记也不能让上下文一直涨着等它；换窗后标记重置，新窗口有自己的一次。`context-overflow` 触发时不推迟——那是溢出之后的补救，晚一步就是失败。阈值复算与基类公式对齐（`floor(min(W × ratio, W − 预留 − 余量))`），基类改公式时这里要同步。
 
 节流用进程内 `WeakMap` 而不是 `sessionProjections`：插件生命周期与会话同进程，投影会引入额外服务依赖。进程重启后最多多发一条读数，代价可接受。
 
@@ -178,7 +178,7 @@ dsh-compact-codex: 缓存保活已发出（第 1 次）；读缓存 75084、写�
 - **`tools` 要跟着保活请求走。** 工具定义排在请求最前面，属于缓存前缀的一部分；漏掉它们，命中的前缀会短一截，省下的读被一次重写吃掉。
 - **计数要在发出之前占位，不能在成功之后。** 检查是周期性的，而 `fire()` 是异步的；等返回才计数，两个周期会同时看到「还没到上限」而各发一次，实际发出数超过 `idleKeepaliveBudget`。
 
-调度以**周期检查**为主（`checkEveryMs`，默认 15 秒），另在 `agent/status` 的 idle 事件上补一次机会。周期检查是主要路径：idle 那条链要三个条件同时成立（事件到达、基线已建立、定时器未占位），断任何一环都不触发，而且失败是静默的。保活是周期性的动作，定时器不挑触发时机，`unref` 也不拖住进程退出。
+调度以**周期检查**为主（`checkEveryMs`，默认 15 秒），另在 `agent/status` 的 idle 事件上补一次机会。周期检查是主要路径：idle 那条链要三个条件同时成立（事件到达、基线已建立、定时器未占位），断任何一环都不触发，而且失败是静默的。保活是周期性的动作，定时器不挑触发时机，`unref` 也不拖住进程退出。定时器通过 `ctx.effect` 挂在插件 fiber 上，热重载或卸载时一并清除；`schedule()` 把 `agent.status === 'running'` 作为 `isBusy` 传给决策，回合进行中不插保活请求。
 
 ## 冷缓存换窗
 
@@ -189,6 +189,6 @@ dsh 没有「消息进入前」的钩子（`prompt/submit` 那一类不存在）
 它不发起模型调用（换窗走 `compactRegion`），所以默认开着没有额度风险。门槛不满足就静静放过。四个条件同时成立才换：
 
 1. 已经有缓存基线（`lastActivityAt` 非空）；
-2. 距上次活动已超过 `cacheTtlMs`；
+2. 距上次真实活动已超过 `cacheTtlMs`——`lastActivityAt` 只在真实模型响应落盘（`assistant/message`）或保活成功时刷新；每次 pre-step 的 `observe` 只更新前缀规模与偏差比（`noteUsage`），不刷新它，否则这个条件永远不成立；
 3. 当前上下文用量不低于 `coldMinTokens`；
 4. 账本门槛通过（否则换窗会丢掉没记下来的东西）。

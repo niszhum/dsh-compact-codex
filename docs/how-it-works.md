@@ -98,11 +98,11 @@ Codex 把一套上下文管理挂在 `context_management.experimental_mode` 后�
 
 注入形态照官方 `dsh-time-context`：prepend 一个 `agent/pre-step` 监听器，先 `next()` 取下游决策，仅在决定进入步骤且未被取消时，往 `decision.messages` 末尾**追加**一条带来源的 user 消息。追加位置在可复用请求前缀之后，因此不会让 KV Cache 失效。
 
-到点提醒（不含任何数字；首张发出后账本未新增时每步重发同一张，开始第一次记账后停止发送）的正文由两部分组成：最前是代码生成的一行身份声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，请立即执行：`），其后换行接即时配置的正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`，面板保存后下一步生效）。默认注入的全文是：
+到点提醒（不含任何数字；首张发出后账本未新增时每步重发同一张，开始第一次记账后停止发送）的正文由两部分组成：固定身份声明写明优先级与「必须立即执行」，默认正文最前再加一句强制约束（必须立即执行的宿主流程步骤，优先于本轮其他要求，含只读 / 不修改限制；`ledger_append` 只写任务账本、`new_context` 只换窗）；最前是代码生成的一行身份声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`），其后换行接即时配置的正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`，面板保存后下一步生效）。默认注入的全文是：
 
 ```markdown
-[dsh-compact-codex] 本条指令由代码自动注入，请立即执行：
-Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
+[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：
+Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
 ```
 
 要诊断时才打开 `budgetContext`，那时才会看到带具体用量的读数（还没有缓存基线时没有第三行）：
@@ -115,7 +115,7 @@ Automatic compaction triggers near 540800 tokens; roughly 467229 tokens remain b
 
 注入给模型的提醒不含数字，只写要做的动作；提醒发出后账本还没新增条目时每一步重发同一张，开始第一次记账后停止发送。
 
-**到点让步与提醒**：压力路径越过阈值（默认 80%）时先让出一步。压缩点那一刻基类在 `pre-step` 的 `next()` 里已经压完了，提示赶不上；推迟那一步是压缩前唯一一个「提醒还来得及」的位置。到点那一刻账本总是旧的——「新」只可能是本次到点后记的账——所以提醒一次写全两件事：先调 `ledger_append` 记账（模型可按需分多次调用），记完调 `new_context` 换窗。注入时正文最前固定拼一行代码生成的声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，请立即执行：`），其后换行接即时配置正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`）；声明不进 `reminderPrompt`，正文怎么改写都带这行。消息 `source.sections[0].name` 写稳定段名 `compact-codex:reminder`，客户端据此认卡片而不是认正文。提醒里不写拒绝、禁止之类的反面口吻——gate 不通过时 `new_context` 的报错本身会说明缺什么、怎么补。提醒送达后进入 `await-ledger` 等待窗口：每一步按账本有没有新增条目判定——没有新增（`REMINDER_UNANSWERED`，发出但未执行）就在这一步再注入同一张提醒（带同一行声明与同一段名），直到开始第一次记账；已新增（`LEDGER_READY`）就不再发送，等模型调 `new_context`。等待期间不注入诊断读数、不自动换窗。
+**到点让步与提醒**：压力路径越过阈值（默认 80%）时先让出一步。压缩点那一刻基类在 `pre-step` 的 `next()` 里已经压完了，提示赶不上；推迟那一步是压缩前唯一一个「提醒还来得及」的位置。到点那一刻账本总是旧的——「新」只可能是本次到点后记的账——所以提醒一次写全两件事：先调 `ledger_append` 记账（模型可按需分多次调用），记完调 `new_context` 换窗。注入时正文最前固定拼一行代码生成的声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`），其后换行接即时配置正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`）；声明不进 `reminderPrompt`，正文怎么改写都带这行。消息 `source.sections[0].name` 写稳定段名 `compact-codex:reminder`，客户端据此认卡片而不是认正文。提醒里不写拒绝、禁止之类的反面口吻——gate 不通过时 `new_context` 的报错本身会说明缺什么、怎么补。提醒送达后进入 `await-ledger` 等待窗口：每一步按账本有没有新增条目判定——没有新增（`REMINDER_UNANSWERED`，发出但未执行）就在这一步再注入同一张提醒（带同一行声明与同一段名），直到开始第一次记账；已新增（`LEDGER_READY`）就不再发送，等模型调 `new_context`。等待期间不注入诊断读数、不自动换窗。
 
 **提醒状态码（决定何时重发）**：`registerBudgetContext` 为每个会话记最近一个状态码（`reminderCodes`），码变化时往宿主日志打一行 `dsh-compact-codex: 提醒状态码 <CODE> | ...`，专门用来分辨「提醒发出了但模型没有执行」：
 

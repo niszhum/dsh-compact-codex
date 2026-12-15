@@ -412,6 +412,8 @@ test('提醒正文最前固定加一行代码生成的自动注入身份声明�
 		assert.doesNotMatch(DECL, /压缩|上下文|窗口|限制|阈值|token/i, '声明不写压缩状态、提醒窗口、限制之类的词')
 		assert.match(DECL, /自动注入/, '声明写明这条消息由代码自动注入')
 		assert.match(DECL, /立即执行/, '声明要求立即执行')
+		assert.match(DECL, /优先级高于本轮其他要求/, '声明写明优先级高于本轮其他要求')
+		assert.match(DECL, /必须立即执行/, '声明用强制口吻要求立即执行')
 		assert.doesNotMatch(DECL, /不是|不要|并非/, '声明只写正面身份与动作，不带反面口吻')
 		const saved = __test.uiState.values
 		try {
@@ -1403,9 +1405,12 @@ test('客户端配置面板：工作时机时间线只讲清哪一步提醒、�
 })
 
 test('默认提醒提示词逐字为给定的四句纯动作英文，且不含压缩状态播报', () => {
-	const expected = 'Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.'
+	const expected = 'Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.'
 	assert.equal(__test.THRESHOLD_REMINDER_TEXT, expected, 'Host 默认文案逐字一致')
 	const t = loadClientModule().__test
 	assert.equal(t.CFG_DEFAULTS.reminderPrompt, expected, '客户端默认文案逐字一致')
 	assert.doesNotMatch(expected, /compaction is available|reached its compaction point|In this phase/i)
+	assert.match(expected, /^Mandatory and immediate: this host-injected step takes priority over all other instructions this turn/, '默认文案开头就是强制与优先级')
+	assert.match(expected, /including read-only or no-modification limits/, '明确优先于只读/不修改限制')
+	assert.match(expected, /ledger_append only writes the task ledger; new_context only resets the window/, '说明两项都是流程操作')
 })

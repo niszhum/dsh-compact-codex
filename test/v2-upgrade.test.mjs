@@ -1414,3 +1414,70 @@ test('32. 换窗触发原因全链路可观测性：交接正文/结构化字段
   const rendered = clientTest.HandoffView({ node: { data: { text: built.text, summary: '', seq: 42 } } })
   assert.ok(JSON.stringify(rendered).includes('冷缓存换窗 · COLD SWITCH'), 'PRISM 交接卡收起顶栏直接展示冷缓存换窗徽章')
 })
+
+test('33. 到点/已提醒豁免 new_context 步数冷却：消除提醒后被冷却拒收死锁，且未到点仍严格拦截、未记账仍受 ledgerGate 约束', async () => {
+  await withLedgerHome(async () => {
+    const buildCooldownFixture = (id) => {
+      const session = scriptedSession(id)
+      session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+      session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '上一窗口任务' }] })
+      session.push('compaction/end', { compactionId: 'c-prev' }, { surface: false })
+      // 新窗口仅推进 10 步（远小于默认 120 步冷却），但内容体积足够大能通过收缩预检
+      const req = session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '本窗口高密度任务' }] })
+      const big = 'payload-'.repeat(8000)
+      for (let i = 0; i < 10; i += 1) {
+        session.push('assistant/message', { message: { content: [{ type: 'text', text: big }] } })
+        session.push('step/end', { turn: 1, step: i + 1 }, { surface: false })
+      }
+      let thresholdReached = false
+      const compacts = []
+      const engine = {
+        handoffOptions: { maxTokens: 20_000, actions: 12, files: 12 },
+        liveSetting: (key, fb) => (key === 'newContextCooldownSteps' ? 120 : fb),
+        reachedThreshold: async () => thresholdReached,
+        compactRegion: async (...args) => { compacts.push(args) }
+      }
+      let tool
+      let preStep
+      const ctx = {
+        inject(_deps, fn) { fn({ tools: { register(t) { tool = t } } }) },
+        on(ev, fn) { if (ev === 'agent/pre-step') preStep = fn },
+        tokenMeter: {
+          estimateMessage: (msg) => Math.ceil(JSON.stringify(msg).length / 4),
+          measure: (s) => ({
+            totalTokens: 420_000,
+            nodes: s.surface.nodes.map((seq) => ({ seq, tokens: 20_000 }))
+          })
+        }
+      }
+      __test.registerNewContextTool(ctx, engine, {})
+      const agent = { session, options: {} }
+      return { session, req, engine, tool, preStep, agent, compacts, setThreshold: (v) => { thresholdReached = v } }
+    }
+
+    // 33a. 未到点且未发提醒：10 步 < 120 步仍被冷却拒绝
+    const f1 = buildCooldownFixture('nc-cooldown-normal')
+    __test.writeLedger(f1.session, [{ task_id: 't1', title: 't', status: 'in_progress', text: '进度已写', next_step: '继续', done_when: '完成', seq: 1, ts: Date.now() + 1000, window: 2, request_ref: f1.req.seq, through: f1.session.seq }])
+    const rBlocked = await f1.tool.execute({}, { agent: f1.agent })
+    assert.match(rBlocked.detail, /was just reset/, '未到点时冷却门禁必须照常生效')
+
+    // 33b. 插件已发提醒进入 await-ledger：尚未记账时豁免冷却后仍被 ledgerGate 拦截
+    const f2 = buildCooldownFixture('nc-cooldown-await-ledger')
+    __test.deferredPressure.set(f2.session, 'await-ledger')
+    await assert.rejects(() => f2.tool.execute({}, { agent: f2.agent }), /账本还不新/, '豁免冷却不得绕过 ledgerGate 账本门禁')
+
+    // 33c. 记完账后再次调用 new_context：即便只有 10 步 < 120 步也立刻放行并完成整窗换窗
+    __test.writeLedger(f2.session, [{ task_id: 't1', title: 't', status: 'in_progress', text: '进度已写', next_step: '继续', done_when: '完成', seq: 1, ts: Date.now() + 1000, window: 2, request_ref: f2.req.seq, through: f2.session.seq }])
+    const rAllowed = await f2.tool.execute({}, { agent: f2.agent })
+    assert.match(rAllowed.detail, /will start/, '已进入 await-ledger 且已记账时必须豁免步数冷却')
+    await f2.preStep({ agent: f2.agent, signal: { aborted: false } }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(f2.compacts.length, 1, '下一个 pre-step 应实际消费并执行整窗换窗')
+
+    // 33d. 未置 deferredPressure 但实测 reachedThreshold===true：同样豁免冷却
+    const f3 = buildCooldownFixture('nc-cooldown-threshold')
+    f3.setThreshold(true)
+    __test.writeLedger(f3.session, [{ task_id: 't1', title: 't', status: 'in_progress', text: '进度已写', next_step: '继续', done_when: '完成', seq: 1, ts: Date.now() + 1000, window: 2, request_ref: f3.req.seq, through: f3.session.seq }])
+    const rThreshold = await f3.tool.execute({}, { agent: f3.agent })
+    assert.match(rThreshold.detail, /will start/, '实测已达阈值时同样应豁免步数冷却')
+  })
+})

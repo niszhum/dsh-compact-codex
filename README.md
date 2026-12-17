@@ -123,12 +123,12 @@ Mandatory and immediate: this host-injected step takes priority over all other i
 
 | 工具 | 说明 |
 | --- | --- |
-| `new_context` | 模型主动请求换窗。调用只登记请求，在下一个步边界消费并执行换窗；环境状态不受影响。窗口刚重置过、还在冷却步数内时直接拒绝并说明；上下文还不够大（与真实换窗同源估算带框交接信息不小于被替换历史）时直接回绝并说明，不登记请求；消费阶段若仍失败，仅将**不含任何 token/预算数字**的脱敏「窗口没有重置」通知注入下一步，原始原因落宿主 stderr |
+| `new_context` | 模型主动请求换窗。调用只登记请求，在下一个步边界消费并执行换窗；环境状态不受影响。窗口未到阈值且还在冷却步数内时直接拒绝并说明（已达阈值或已发换窗提醒时自动豁免步数冷却，避免死锁）；上下文还不够大（与真实换窗同源估算带框交接信息不小于被替换历史）时直接回绝并说明，不登记请求；消费阶段若仍失败，仅将**不含任何 token/预算数字**的脱敏「窗口没有重置」通知注入下一步，原始原因落宿主 stderr |
 | `ledger_append` | 向任务账本追加一条记录。这是模型自己的义务、不是等提醒——完成一个阶段就记一条。`task_id` 标识任务（系统保留 `auto-snapshot` 禁止人工写入），`status` 取 `in_progress` / `done` / `superseded` / `blocked`，未完成时写 `next_step`（接着做什么）、`done_when`（做到哪算完，最多 600 字），`text` 最多 3000 字、`title` 200 字（超长按句末边界软截断保存并在回执提醒）。标 `done` 的 `evidence` 同时支持成功 `tool/result` 与 PTC `tool/ptc-dispatch` 的 `#seq`，省略时自动关联本窗口最近一条成功工具结果，显式填错/报错则拒收并附候选 `#seq` 列表。`anchors` 可选，支持工作区相对或绝对路径（经 `realpath` 封堵符号链接/junction 越界，越界锚点零读盘软跳过）、空白/换行容错、多命中保留行号，失效/二进制/目录锚点软跳过而不拒收整条正文 |
 | `ledger_read` | 读任务账本。`view` 取 `home`（默认，跨窗口的账本总览：进行中 / 受阻的任务与它们的下一步、完成判据——刚换完窗口时用它）/ `current`（只列本窗口里新记的条目，刚换窗还没记账时为空）/ `search`（覆盖标题、正文、下一步、`done_when`、`anchors`、`evidence`、`superseded_by` 全字段按词搜索）/ `summary`（全部任务终态速览）/ `notes`（从已完成任务提炼只读经验备忘，显式声明非可执行指令） |
 | `history` | 检索或读取历史（含原生 `tool/ptc-dispatch` 记录，按增量索引 O(ΔN) 加速）。`action` 为 `search`（按词、角色、工具名、路径、窗口过滤）或 `read`（按编号读原文，`field: "input"` 读那次调用的完整参数） |
 
-`new_context` 有两道账本门槛：本窗口在最新用户请求之后记过账，且最近一次记账之后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）个。两道只在「本窗口有新的真人请求」时检查；当账本为空且已触发提醒进入 `await-ledger`，或本窗口未记账工具结果超过 `ledgerTailSteps` 时同样拦截，不再空账本放行（`tool/ptc-dispatch` 归入动作段与 `history`，不计入 `ledgerGate` 步数）。刚换过窗的冷却步数为 `newContextCooldownSteps`（默认 120 步，按真实助手步 `step` 计数而非事件序号差），冷却内直接回一句说明而不抛错。
+`new_context` 有两道账本门槛：本窗口在最新用户请求之后记过账，且最近一次记账之后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）个。两道只在「本窗口有新的真人请求」时检查；当账本为空且已触发提醒进入 `await-ledger`，或本窗口未记账工具结果超过 `ledgerTailSteps` 时同样拦截，不再空账本放行（`tool/ptc-dispatch` 归入动作段与 `history`，不计入 `ledgerGate` 步数）。刚换过窗的冷却步数为 `newContextCooldownSteps`（默认 120 步，按真实助手步 `step` 计数而非事件序号差），未到点时冷却内直接回一句说明而不抛错；一旦已达阈值或已注入换窗提醒（`armed` / `await-ledger`）则自动豁免步数冷却，继续走账本门槛与收缩预检。
 
 门槛之后还有一道与真实换窗同源的收缩预检：同步计入校准比与待提交自动快照估算带框交接信息与被替换历史，交接信息不更小时直接返回说明、不登记请求。万一消费阶段仍失败，只把零数字的脱敏提示作为一条来源为 `compact-codex` 的消息注入下一步，明示「窗口没有重置」（原始原因仅落宿主 stderr）。带 `error` 的失败 `compaction/end` 不算换窗：它不计入窗口号、冷却与账本覆盖边界。
 
@@ -181,7 +181,7 @@ Mandatory and immediate: this host-injected step takes priority over all other i
 | `auto` | `true` | ✓ | 自动压缩开关：关掉后压力、溢出、模型切换都不再自动换窗；手动 `new_context` 与 `/compact` 仍可用 |
 | `reminderPrompt` | `THRESHOLD_REMINDER_TEXT` | ✓ | 到点提醒（含未记账时每步重发的那张）的正文。须为非空字符串（构造时只有空白即抛错）；面板保存后下一步注入新正文，空白回落默认。客户端靠消息来源段名 `compact-codex:reminder` 识别提醒卡，正文怎么改都不影响卡片接管 |
 | `ledgerTailSteps` | `25` | ✓ | 最近一次记账后允许的未记账工具结果数；超过即 `ledgerGate` 拒绝换窗 |
-| `newContextCooldownSteps` | `120` | ✓ | 刚换窗后的冷却步数（会话事件编号）；冷却内 `new_context` 回一句说明而不抛错 |
+| `newContextCooldownSteps` | `120` | ✓ | 刚换窗后的冷却步数（按真实助手步 `step` 计数）；未到点时在冷却内拒收并回说明，已到阈值或已发提醒时自动豁免 |
 | `compactionRetries` | `1` | ✓ | 模型切换换窗的重试次数（`compactPressure`） |
 | `maxOverflowRetries` | `1` | ✓ | 上下文溢出后自动恢复的重试次数 |
 | `calibrateEstimate` | `true` | ✓ | 后台启用 EWMA 平滑偏差校准（修正本地中文 token 估算低估，模型不可见） |

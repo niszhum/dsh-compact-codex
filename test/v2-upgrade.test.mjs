@@ -1,0 +1,963 @@
+/**
+ * dsh-compact-codex v2.0.0 缺陷修复与六大主轴优化专项回归测试。
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { existsSync, mkdirSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import CodexCompactionPlugin, { CodexCompactionEngine, __test } from '../lib/index.js'
+import { FIELD_SPECS, validateCrossFieldConfig } from '../lib/config.js'
+import { ledgerPath } from '../lib/tools.js'
+import { BACKEND_FROM, discoverPresetFiles, generatePatch, injectConfig, splitAsarPath } from '../sync-presets.mjs'
+import {
+  decideKeepalive,
+  evaluateKeepaliveResult,
+  fingerprintRequest,
+  initialCacheState,
+  noteActivity,
+  noteUsage,
+  resetWindowCacheBaseline
+} from '../lib/cache.js'
+import {
+  appendAutoSnapshot,
+  distillProjectNotes,
+  renderHome,
+  searchEntries,
+  stampEntry,
+  tasksOf,
+  validateAppend
+} from '../lib/ledger.js'
+
+function withLedgerHome(fn) {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-v2-'))
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const cleanup = () => {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    rmSync(home, { recursive: true, force: true })
+  }
+  try {
+    const res = fn(home)
+    if (res && typeof res.then === 'function') return res.finally(cleanup)
+    cleanup()
+    return res
+  } catch (err) {
+    cleanup()
+    throw err
+  }
+}
+
+function scriptedSession(id) {
+  const events = []
+  const bySeq = new Map()
+  const surfaceNodes = []
+  let seq = 1
+  let header = { config: { provider: 'p', model: 'm', maxTokens: 10_000 } }
+  return {
+    id,
+    get seq() { return seq - 1 },
+    set seq(v) { seq = v + 1 },
+    surface: { nodes: surfaceNodes },
+    push(type, data, opts = {}) {
+      const ev = { type, seq: seq++, data, time: opts.time ?? (1000 + seq * 10) }
+      events.push(ev)
+      bySeq.set(ev.seq, ev)
+      if (opts.surface !== false && (type === 'system/message' || type === 'user/message' || type === 'assistant/message' || type === 'tool/result')) {
+        surfaceNodes.push(ev.seq)
+      }
+      return ev
+    },
+    eventAt: (n) => bySeq.get(Number(n)),
+    snapshotEvents: () => events,
+    requestHeader: () => header,
+    setHeader(h) { header = h }
+  }
+}
+
+function loadClientModule() {
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  let factory
+  const fakeWindow = { __ModuleLoader__: { load(spec) { factory = spec.factory } } }
+  const fakeReact = { Fragment: Symbol('Fragment'), createElement: (t, p, ...c) => ({ type: t, props: p, children: c }), useState: (v) => [typeof v === 'function' ? v() : v, () => {}], useEffect: () => {}, useRef: (v) => ({ current: v }) }
+  new Function('window', source)(fakeWindow)
+  return factory((id) => { if (id === 'react') return fakeReact; throw new Error('unexpected require ' + id) })
+}
+
+test('1. 根锚点行空载体：只发布 uiState，不实例化引擎、不挂监听器、不起定时器', () => {
+  const saved = __test.uiState.values
+  try {
+    __test.uiState.values = {}
+    const events = []
+    const plugins = []
+    const disposers = []
+    const anchorCtx = {
+      fiber: { entry: { options: { id: __test.ANCHOR_ENTRY_ID } } },
+      on(ev, fn) { events.push(ev); return () => {} },
+      plugin(p, cfg) { plugins.push({ p, cfg }) },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) }
+    }
+    CodexCompactionPlugin.apply(anchorCtx, { cacheTtlMs: { get: () => 7_200_000 }, keepalive: { get: () => false } })
+    assert.equal(plugins.length, 0, '锚点行不挂载引擎子类')
+    assert.deepEqual(events, ['loader/volatile-update'], '锚点行只订阅 volatile-update')
+    assert.equal(__test.uiState.values.cacheTtlMs, 7_200_000)
+    assert.equal(__test.uiState.values.keepalive, false)
+    for (const d of disposers) d()
+    assert.deepEqual(__test.uiState.values, {}, '锚点卸载时清空 uiState，不留脏缓存')
+
+    // 预设行正常挂载内部已校验引擎子类
+    const presetPlugins = []
+    const presetCtx = {
+      fiber: { entry: { options: { id: 'compaction-basic' } } },
+      plugin(p, cfg) { presetPlugins.push({ p, cfg }) }
+    }
+    CodexCompactionPlugin.apply(presetCtx, { thresholdRatio: 0.75 })
+    assert.equal(presetPlugins.length, 1)
+    assert.equal(presetPlugins[0].p.Config, undefined, '避免重复校验已包装为 Volatile 的 config')
+  } finally {
+    __test.uiState.values = saved
+  }
+})
+
+test('2. 预算静默红线：开启 budgetContext=true 时仅写宿主日志与遥测，绝不向模型注入预算数字', async () => {
+  await withLedgerHome(async () => {
+    const session = scriptedSession('silent-budget')
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] })
+    let handler
+    const ctx = {
+      on(ev, fn) { if (ev === 'agent/pre-step') handler = fn },
+      llm: { resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 20_000 }) },
+      tokenMeter: { measure: () => ({ totalTokens: 50_000 }) }
+    }
+    __test.registerBudgetContext(ctx, { thresholdRatio: 0.8, headroomTokens: 0 }, {
+      read: (k, fb) => (k === 'budgetContext' ? true : k === 'budgetRefreshMs' ? 0 : fb)
+    })
+    const logs = []
+    const realErr = console.error
+    console.error = (...a) => logs.push(a.join(' '))
+    try {
+      const decision = await handler({ agent: { session }, signal: {} }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(decision.messages.length, 0, '绝不向模型上下文注入任何预算读数')
+      assert.ok(logs.some((l) => l.includes('[遥测]') && l.includes('50000')), '遥测仅写入宿主日志')
+      const tele = __test.sessionTelemetry.get(session)
+      assert.equal(tele.usedTokens, 50_000)
+      assert.equal(tele.contextWindow, 200_000)
+    } finally {
+      console.error = realErr
+    }
+  })
+})
+
+test('3. 后台硬缓冲强收口无数字，且在 threshold===pressureBudget 时不误触', async () => {
+  await withLedgerHome(async () => {
+    // 3a: W=600k, reserved=150k, ratio=0.8 -> threshold=450k===pressureBudget -> hardBufferTokens 应为 undefined
+    const clamped = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0, hardBufferRatio: 0.94 }, { provider: 'p', model: 'm' }, 600_000, 150_000)
+    assert.equal(clamped.thresholdTokens, 450_000)
+    assert.equal(clamped.hardBufferTokens, undefined, '无缓冲余量时不误设硬缓冲点')
+
+    // 3b: W=200k, reserved=10k, ratio=0.8 -> threshold=160k, hardBuffer=188k
+    const session = scriptedSession('hard-buffer')
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] })
+    let usedNow = 165_000
+    let handler
+    const ctx = {
+      on(ev, fn) { if (ev === 'agent/pre-step') handler = fn },
+      llm: { resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 10_000 }) },
+      tokenMeter: { measure: () => ({ totalTokens: usedNow }) }
+    }
+    __test.registerBudgetContext(ctx, { thresholdRatio: 0.8, headroomTokens: 0, hardBufferRatio: 0.94 })
+    const runStep = () => handler({ agent: { session }, signal: {} }, async () => ({ kind: 'enter', messages: [] }))
+
+    const d1 = await runStep()
+    assert.equal(d1.messages.length, 1)
+    assert.equal(__test.reminderCodeOf(session), 'REMINDER_SENT')
+
+    // 模型记账后继续拖延且用量冲破 188k 硬缓冲 -> 发一次无数字强收口指令
+    __test.writeLedger(session, [{ task_id: 't1', title: 'T', status: 'in_progress', text: 'ok', seq: 1, ts: Date.now(), window: 1, request_ref: 2 }])
+    session.seq += 1
+    usedNow = 190_000
+    const d2 = await runStep()
+    assert.equal(d2.messages.length, 1)
+    const urgentText = d2.messages[0].content[0].text
+    assert.match(urgentText, /URGENT host directive/)
+    assert.doesNotMatch(urgentText, /190000|188000|200000|94%|95%/, '硬缓冲强收口绝不暴露预算数字')
+    assert.equal(__test.reminderCodeOf(session), 'HARD_BUFFER_SENT')
+
+    // 下一步不再重复轰炸硬缓冲
+    session.seq += 1
+    const d3 = await runStep()
+    assert.equal(d3.messages.length, 0)
+  })
+})
+
+test('4. new_context 消费成功后剥离同一步内层旧提醒，失败时严禁透出数字', async () => {
+  await withLedgerHome(async () => {
+    const session = scriptedSession('strip-old-reminder')
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'req '.repeat(400) }] })
+    session.push('assistant/message', { message: { content: [{ type: 'text', text: 'reply '.repeat(400) }] } })
+    let tool
+    let preStep
+    const ctx = {
+      on(ev, fn) { if (ev === 'agent/pre-step') preStep = fn },
+      inject(_s, cb) { cb({ tools: { register: (t) => { tool = t } } }) }
+    }
+    const engine = { compactRegion: async () => ({}) }
+    __test.registerNewContextTool(ctx, engine)
+    const agent = { session, options: {} }
+    const res = await tool.execute({}, { agent })
+    assert.match(res.detail, /will start/)
+
+    // 模拟内层 pre-step 在同一轮塞了一条旧插件提醒 + 一条正常消息
+    const dec = await preStep({ agent }, async () => ({
+      kind: 'enter',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'keep-me' }] },
+        { role: 'user', source: { kind: 'compact-codex' }, content: [{ type: 'text', text: 'stale-reminder' }] }
+      ]
+    }))
+    assert.equal(dec.messages.length, 1)
+    assert.equal(dec.messages[0].content[0].text, 'keep-me', '换窗后剥离同一步旧提醒，保留正常消息')
+
+    // 失败场景：报错包含 token 数字，模型侧通知严禁含任何数字
+    const failEngine = { compactRegion: async () => { throw new Error('estimated framed tokens 21450 >= 18200') } }
+    __test.registerNewContextTool(ctx, failEngine)
+    await tool.execute({}, { agent })
+    const realErr = console.error
+    console.error = () => {}
+    try {
+      const failDec = await preStep({ agent }, async () => ({ kind: 'enter', messages: [] }))
+      const msg = failDec.messages[0].content[0].text
+      assert.match(msg, /new_context failed/)
+      assert.match(msg, /NOT reset/)
+      assert.doesNotMatch(msg, /\d/, '失败通知绝不向模型泄露任何数字')
+    } finally {
+      console.error = realErr
+    }
+  })
+})
+
+test('5. liveOptions 键名修复：面板修改 keepalive 与 cacheTtlMs 立即生效于缓存引擎', async () => {
+  await withLedgerHome(async () => {
+    const saved = __test.uiState.values
+    const disposers = []
+    try {
+      __test.uiState.values = {}
+      const session = scriptedSession('live-keeper-keys')
+      session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+      session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] })
+      session.push('assistant/message', { message: { content: [{ type: 'text', text: 'working' }] } })
+      let compacted = 0
+      const engine = { compactRegion: async () => { compacted += 1 } }
+      let preStep
+      const ctx = {
+        on(ev, fn) { if (ev === 'agent/pre-step') preStep = fn },
+        effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+        tokenMeter: { measure: () => ({ totalTokens: 200_000 }) },
+        llm: { async *stream() {} }
+      }
+      __test.registerCacheKeeper(ctx, engine, { coldSwitch: true, cacheTtlMs: 3_600_000, coldMinTokens: 100_000, keepalive: true })
+      const state = __test.cacheStateOf(session)
+      state.lastActivityAt = Date.now() - 4_000_000 // 空闲 4000s > 默认 3600s
+
+      // 通过锚点 uiState 热改为 2 小时（7200s）：4000s < 7200s，不应冷换窗
+      __test.uiState.values = { cacheTtlMs: 7_200_000 }
+      await preStep({ agent: { session } }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(compacted, 0, '热改 cacheTtlMs=2h 立即生效，未过期不换窗')
+
+      // 热改回 30 分钟（1800s）：4000s > 1800s，立即冷换窗
+      __test.uiState.values = { cacheTtlMs: 1_800_000 }
+      await preStep({ agent: { session } }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(compacted, 1, '热改 cacheTtlMs=30m 立即触发冷换窗')
+    } finally {
+      __test.uiState.values = saved
+      for (const d of disposers) d()
+    }
+  })
+})
+
+test('6. 自动快照延迟落盘与单槽覆盖：失败不污染账本，成功才落盘且不挤占 5 个真实任务槽', async () => {
+  await withLedgerHome(async () => {
+    // 6a: 单槽覆盖与任务槽保护
+    const realTasks = []
+    for (let i = 1; i <= 5; i += 1) {
+      realTasks.push(stampEntry({ task_id: 'task-' + i, title: '真实任务' + i, status: 'in_progress', text: '进度' + i, next_step: '下一步' + i, done_when: '判据' + i }, { seq: i, ts: i * 100, window: 1 }))
+    }
+    const snap1 = appendAutoSnapshot(realTasks, [{ seq: 10, brief: 'bash：a' }], { seq: 6, ts: 600, window: 1, through: 10, requestRef: 1 }, 1)
+    const snap2 = appendAutoSnapshot(snap1.entries, [{ seq: 20, brief: 'bash：b' }], { seq: 7, ts: 700, window: 2, through: 20, requestRef: 2 }, 2)
+    const autoItems = snap2.entries.filter((e) => e.task_id === 'auto-snapshot')
+    assert.equal(autoItems.length, 1, '自动快照永远单槽覆盖，不滚雪球')
+    assert.equal(autoItems[0].kind, 'auto')
+    assert.equal(tasksOf(snap2.entries).length, 5, '自动快照不进入真实任务列表')
+    const home = renderHome({ window: 3, entries: snap2.entries, requests: [] }, { maxTokens: 8000 })
+    for (let i = 1; i <= 5; i += 1) assert.ok(home.includes('task-' + i), '全部 5 个真实任务完整保留')
+    assert.ok(home.includes('## 系统覆盖边界（自动快照）'), '自动快照单槽独立渲染，不占真实任务位')
+
+    // 6b: 延迟落盘——summarize 不直接写盘，compactRegion 抛错不写盘，commitAfterCompaction 才写盘
+    const session = scriptedSession('deferred-snap')
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '任务' }] })
+    session.push('assistant/message', { message: { content: [{ type: 'tool-call', id: 'c1', name: 'pwsh', arguments: '{"command":"ls"}' }] } })
+    session.push('tool/result', { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] } })
+    const engine = Object.create(CodexCompactionEngine.prototype)
+    engine.config = { maxTokens: 65536 }
+    engine.liveSetting = (_k, fb) => fb
+    await engine.summarize({}, { session, options: {} })
+    assert.equal(__test.readLedger(session).length, 0, 'summarize 期间绝不提前写盘污染账本')
+    engine.commitAfterCompaction(session)
+    assert.equal(__test.readLedger(session).length, 1, '提交成功后自动快照安全落盘')
+  })
+})
+
+test('7. PTC 0.3.0-rc.2 适配 + filePathsOf 防误抓 read + 文件按最新 seq 排序', () => {
+  // 混合 write 与 read 的 run_code 脚本，不能误抓后续 tools.read 的路径
+  const mixedCode = JSON.stringify({
+    code: 'await tools.write({ file_path: "src/written.js", content: "ok" }); await tools.read({ file_path: "src/readonly.js" }); await tools.edit({ file_path: "src/edited.js", old_string: "a", new_string: "b" });'
+  })
+  assert.deepEqual(__test.filePathsOf(mixedCode), ['src/written.js', 'src/edited.js'], '严禁将后续 tools.read 误抓进写文件列表')
+
+  // tool/ptc-dispatch 写 diffs 与最新修改排序
+  const session = scriptedSession('ptc-files')
+  session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '改文件' }] })
+  session.push('tool/ptc-dispatch', { name: 'edit', arguments: { file_path: 'a.js' }, meta: { diffs: [{ path: 'a.js' }] }, content: [] }, { surface: false })
+  session.push('tool/ptc-dispatch', { name: 'edit', arguments: { file_path: 'b.js' }, meta: { diffs: [{ path: 'b.js' }] }, content: [] }, { surface: false })
+  session.push('tool/ptc-dispatch', { name: 'edit', arguments: { file_path: 'a.js' }, meta: { diffs: [{ path: 'a.js' }] }, content: [] }, { surface: false })
+  const built = __test.buildHandoff(session, { maxTokens: 20_000, actions: 12, files: 1 })
+  assert.deepEqual(built.structured.files.map((f) => f.path), ['a.js'], 'a.js 再次修改后刷新到末尾，裁剪保留 1 项时保住最新改动的 a.js')
+})
+
+test('8. 六档阶梯式弹性裁剪：偏紧预算下渐进收缩而非整段砍空', () => {
+  const session = scriptedSession('tiered-trim')
+  session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '起点任务' }] })
+  for (let i = 1; i <= 15; i += 1) {
+    session.push('assistant/message', { message: { content: [{ type: 'tool-call', id: 'id' + i, name: 'write', arguments: JSON.stringify({ file_path: 'dir/file-' + i + '.js', content: 'x' }) }] } })
+    session.push('tool/result', { message: { toolCallId: 'id' + i, content: [{ type: 'text', text: 'ok '.repeat(30) }] }, meta: { diffs: [{ path: 'dir/file-' + i + '.js' }] } })
+  }
+  session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '最新请求' }] })
+  const full = __test.buildHandoff(session, { maxTokens: 20_000, actions: 12, files: 12 })
+  assert.equal(full.structured.version, 2)
+  assert.equal(full.structured.actions.length, 12)
+  // 设一个中间档预算：放不下全部 12 动作+12 文件，但放得下收缩后的 6 或 3 动作
+  const fullTokens = __test.estimateTokens(full.text)
+  const mid = __test.buildHandoff(session, { maxTokens: Math.max(400, fullTokens - 220), actions: 12, files: 12 })
+  assert.ok(mid.structured.actions.length > 0 && mid.structured.actions.length < 12, '阶梯收缩保留最新部分动作，而非直接归零')
+  assert.ok(mid.structured.files.length > 0 && mid.structured.files.length <= 12, '阶梯收缩保留最新文件工作集')
+})
+
+test('9. historyRowsOf 支持 tool/ptc-dispatch 且追加事件走增量索引', () => {
+  const session = scriptedSession('ptc-history')
+  session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '排查' }] })
+  session.push('tool/ptc-dispatch', { name: 'grep', arguments: { pattern: 'needle', path: 'lib/index.js' }, content: [{ type: 'text', text: 'hit line 42' }] }, { surface: false })
+  const rows1 = __test.historyRowsOf(session)
+  assert.equal(rows1.length, 2)
+  assert.equal(rows1[1].tool, 'grep')
+  assert.equal(rows1[1].path, 'lib/index.js')
+  // 同 seq 返回同一数组引用（O(1) 缓存命中）
+  assert.strictEqual(__test.historyRowsOf(session), rows1)
+  // 追加新事件：增量追加到同一 rows 数组
+  session.push('tool/ptc-dispatch', { name: 'edit', arguments: { file_path: 'lib/cache.js' }, meta: { diffs: [{ path: 'lib/cache.js' }] }, content: [{ type: 'text', text: 'patched' }] }, { surface: false })
+  const rows2 = __test.historyRowsOf(session)
+  assert.strictEqual(rows2, rows1, '增量追加复用既有行数组，不从头全量重扫')
+  assert.equal(rows2.length, 3)
+  const searched = __test.searchHistoryRows(rows2, { tool_name: 'edit', path: 'cache.js' })
+  assert.match(searched, /lib\/cache\.js/)
+})
+
+test('10. 磁盘锚点安全边界（禁越界/超大文件）与行号纠错提示 + 空白字段拦截', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-anchor-'))
+  try {
+    const f = join(dir, 'demo.js')
+    writeFileSync(f, ['const alpha = 1', 'function dup() {}', 'const beta = 2', 'function dup() {}', 'export const uniqueToken = 99'].join('\n'), 'utf8')
+    assert.equal(__test.checkAnchorOnDisk({ path: f, match: 'uniqueToken = 99' }, [dir]).status, 'ok')
+    const amb = __test.checkAnchorOnDisk({ path: f, match: 'function dup() {}' }, [dir])
+    assert.equal(amb.status, 'ambiguous')
+    assert.deepEqual(amb.lines, [2, 4], '重复命中给出精确行号')
+    const miss = __test.checkAnchorOnDisk({ path: f, match: 'export const uniqueToken = 100' }, [dir])
+    assert.equal(miss.status, 'no-match')
+    assert.ok(miss.hints.some((h) => h.line === 5), '未命中给出最相近行号提示')
+    const out = __test.checkAnchorOnDisk({ path: resolve(dir, '..', 'outside.txt'), match: 'x' }, [dir])
+    assert.equal(out.status, 'outside-workspace', '拦截允许根目录之外的任意路径探测')
+
+    // validateAppend 校验空白字段与行号提示透出
+    const probs1 = validateAppend({ task_id: '   ', title: '   ', status: 'in_progress', text: '   ' }, {})
+    assert.ok(probs1.length >= 3, '空白 task_id / title / text 均被拒绝')
+    const probs2 = validateAppend({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'n', anchors: [{ path: f, match: 'function dup() {}' }] }, {
+      checkAnchor: (a) => __test.checkAnchorOnDisk(a, [dir])
+    })
+    assert.ok(probs2.some((p) => p.includes('L2、L4')), 'ambiguous 提示包含具体命中行号')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('11. ledger_read 全字段检索（done_when/anchors/evidence/superseded_by）与 notes 经验备忘', () => {
+  const e1 = stampEntry({
+    task_id: 't-cache', title: '缓存校准', status: 'done', text: '完成 EWMA 平滑校准',
+    done_when: 'calibration 夹紧在 0.5 到 4.0', evidence: [777],
+    anchors: [{ path: 'D:/proj/lib/cache.js', match: 'CALIBRATION_ALPHA', note: '阻尼系数位置' }]
+  }, { seq: 1, ts: 100, window: 1 })
+  const e2 = stampEntry({ task_id: 't-old', title: '旧方案', status: 'superseded', text: '放弃', superseded_by: 't-cache-v2' }, { seq: 2, ts: 200, window: 1 })
+  assert.equal(searchEntries([e1, e2], '0.5 到 4.0').length, 1, '命中 done_when')
+  assert.equal(searchEntries([e1, e2], 'CALIBRATION_ALPHA').length, 1, '命中 anchors.match')
+  assert.equal(searchEntries([e1, e2], '阻尼系数位置').length, 1, '命中 anchors.note')
+  assert.equal(searchEntries([e1, e2], '777').length, 1, '命中 evidence')
+  assert.equal(searchEntries([e1, e2], 't-cache-v2').length, 1, '命中 superseded_by')
+  const notes = distillProjectNotes([e1, e2])
+  assert.match(notes, /只读参考/)
+  assert.match(notes, /\*\*不是\*\*可执行指令/)
+  assert.match(notes, /缓存校准/)
+})
+
+test('12. EWMA 平滑 calibration 校准与 BodyAfterPrefix 增量水位视角', () => {
+  const st = initialCacheState()
+  noteUsage(st, { inputTokens: 100_000, outputTokens: 200 }, 1000, 50_000) // 2.0x
+  assert.equal(st.calibration.smoothedRatio, 2.0)
+  assert.equal(st.windowPrefillBaseline, 100_000)
+  // 第二次极端 10x 被夹紧到 4.0，EWMA 平滑: 0.35*4.0 + 0.65*2.0 = 2.7
+  noteUsage(st, { inputTokens: 500_000, outputTokens: 200 }, 2000, 50_000)
+  assert.ok(Math.abs(st.calibration.smoothedRatio - 2.7) < 1e-6)
+  // measureEffectiveTokens 启用校准时放大未实测估算
+  assert.equal(__test.measureEffectiveTokens({ totalTokens: 10_000 }, st, true), 27_000)
+  assert.equal(__test.measureEffectiveTokens({ totalTokens: 10_000 }, st, false), 10_000)
+  // BodyAfterPrefix：prefill=100k, window=400k, reserved=50k -> pressureBudget=350k, bodySpan=250k -> 100k + 250k*0.8 = 300k
+  const st2 = initialCacheState()
+  st2.windowPrefillBaseline = 100_000
+  const spec = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0, bodyAfterPrefix: true }, { provider: 'p', model: 'm' }, 400_000, 50_000, st2)
+  assert.equal(spec.thresholdTokens, 300_000)
+  assert.equal(spec.prefillBaseline, 100_000)
+})
+
+test('13. 保活参数清洗 + 全重写熔断 + 4 项指纹断链归因', () => {
+  // 清洗冲突推理参数
+  const clean = __test.sanitizeKeepaliveConfig({ provider: 'p', model: 'm', reasoningEffort: 'high', thinking: { enabled: true }, thinkingBudget: 8000, temperature: 0.7, baseUrl: 'https://x' })
+  assert.deepEqual(clean, { provider: 'p', model: 'm', baseUrl: 'https://x' })
+
+  // 保活全重写熔断（cacheRead=0, cacheWrite>0 -> 判失败、不刷新 lastActivityAt）
+  const st = initialCacheState()
+  noteActivity(st, 1000)
+  st.cachedPrefixTokens = 120_000
+  const bad1 = evaluateKeepaliveResult(st, { cacheReadTokens: 0, cacheWriteTokens: 120_000, inputTokens: 50 }, 5000)
+  assert.equal(bad1.ok, false)
+  assert.equal(bad1.reason, 'full_rewrite')
+  assert.equal(st.lastActivityAt, 1000, '全重写绝不刷新 lastActivityAt')
+  assert.equal(st.consecutiveFailures, 1)
+  const bad2 = evaluateKeepaliveResult(st, { cacheReadTokens: 0, cacheWriteTokens: 120_000, inputTokens: 50 }, 6000)
+  assert.equal(st.consecutiveFailures, 2)
+  const dec = decideKeepalive(st, 7000, { enabled: true, ttlMs: 3_600_000, keepaliveAfterMs: 1000, minCacheReadTokens: 40_000, idleKeepaliveBudget: 3, maxConsecutiveFailures: 2 }, false)
+  assert.equal(dec.action, 'stop', '触达连续失败上限后熔断停发')
+
+  // 4 项指纹断链归因：tools 列表变化导致命中率归零
+  const stBreak = initialCacheState()
+  const fp1 = fingerprintRequest({ config: { provider: 'p', model: 'm' }, tools: [{ name: 'a' }] }, [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }])
+  noteUsage(stBreak, { cacheReadTokens: 100_000, cacheWriteTokens: 0, inputTokens: 1000 }, 10_000, 100_000, { fingerprint: fp1, ttlMs: 3_600_000 })
+  const fp2 = fingerprintRequest({ config: { provider: 'p', model: 'm' }, tools: [{ name: 'a' }, { name: 'b' }] }, [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }])
+  noteUsage(stBreak, { cacheReadTokens: 0, cacheWriteTokens: 105_000, inputTokens: 1000 }, 20_000, 105_000, { fingerprint: fp2, ttlMs: 3_600_000 })
+  assert.equal(stBreak.lastCacheBreak?.reason, 'tools_changed', '精准归因为工具列表变动')
+})
+
+test('14. 回合尾静默整理（postTurnSwitch）：idle + 越过 postTurnRatio + 账本过 gate 才触发', async () => {
+  await withLedgerHome(async () => {
+    const disposers = []
+    try {
+      const session = scriptedSession('post-turn')
+      session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+      session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '干活' }] })
+      session.push('assistant/message', { message: { content: [{ type: 'text', text: '完了' }] } })
+      let statusHandler
+      let compactNowCalls = 0
+      const engine = { config: { thresholdRatio: 0.8, headroomTokens: 0, postTurnRatio: 0.7 }, compactNow: async () => { compactNowCalls += 1; return {} } }
+      const ctx = {
+        on(ev, fn) { if (ev === 'agent/status') statusHandler = fn },
+        effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+        llm: { resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 10_000 }) },
+        tokenMeter: { measure: () => ({ totalTokens: 75_000 }) }
+      }
+      __test.registerCacheKeeper(ctx, engine, { postTurnSwitch: true, postTurnRatio: 0.7, auto: true })
+      // 1. 账本只有旧记录（未过 gate）-> 不静默换窗
+      __test.writeLedger(session, [{ task_id: 'old', title: '旧', status: 'in_progress', text: 'x', seq: 1, ts: 1, window: 1, request_ref: 1 }])
+      statusHandler({ agent: { session, status: 'idle' }, status: 'idle' })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(compactNowCalls, 0, '账本未过 gate 时回合尾不静默换窗')
+      // 2. 账本新鲜过 gate -> 回合尾 idle 触发 compactNow
+      __test.writeLedger(session, [{ task_id: 'new', title: '新', status: 'in_progress', text: 'x', seq: 2, ts: Date.now() + 99999, window: 1, request_ref: 2, through: session.seq }])
+      statusHandler({ agent: { session, status: 'idle' }, status: 'idle' })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(compactNowCalls, 1, '回合尾 idle 且过 gate 时自动静默换窗')
+    } finally {
+      for (const d of disposers) d()
+    }
+  })
+})
+
+test('15. 构造前置校验拦截非法值且不残留监听 + modelPolicies.compactionRetries 生效', async () => {
+  let listeners = 0
+  const ctx = { on() { listeners += 1 } }
+  assert.throws(() => new CodexCompactionEngine(ctx, { thresholdRatio: 1.5 }), /thresholdRatio 必须在 \(0, 1\) 内/)
+  assert.throws(() => new CodexCompactionEngine(ctx, { thresholdRatio: 0 }), /thresholdRatio 必须在 \(0, 1\) 内/)
+  assert.throws(() => new CodexCompactionEngine(ctx, { style: 'summary' }), /style 只能是 "reset"/)
+  assert.equal(listeners, 0, '前置校验在 super() 前抛错，零残留监听')
+
+  // modelPolicies[].compactionRetries = 2 覆盖全局 0 -> 允许最多 3 次 resetWindow 尝试
+  const engine = Object.create(CodexCompactionEngine.prototype)
+  engine.config = { thresholdRatio: 0.8, headroomTokens: 0, compactionRetries: 0, modelPolicies: [{ provider: 'p', model: 'm', compactionRetries: 2 }] }
+  let used = 95_000
+  let attempts = 0
+  engine.ctx = {
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 10_000 }) },
+    tokenMeter: { measure: () => ({ totalTokens: used }) }
+  }
+  engine.resetWindow = async () => {
+    attempts += 1
+    if (attempts >= 3) used = 10_000
+    return { ok: attempts }
+  }
+  const res = await engine.compactPressure({ session: {} }, { config: { provider: 'p', model: 'm', maxTokens: 10_000 } }, undefined, true)
+  assert.equal(attempts, 3, '按路由 policy 生效 2 次重试（共 3 次尝试）')
+  assert.deepEqual(res, { ok: 3 })
+})
+
+test('16. 客户端加固：防普通消息劫持、surfaceOp 对象兼容、parseHandoff 仅停真实 footer、失败动作与 CFG_SPECS 对齐', () => {
+  const mod = loadClientModule()
+  const t = mod.__test
+  // 普通用户粘贴含 <compacted-summary> 的消息不能被劫持成桥接交接卡
+  const fakeUserMsg = { type: 'user/message', seq: 10, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '<compacted-summary>hi</compacted-summary>' }] } }
+  assert.equal(t.handoffDefinition.match(fakeUserMsg), null, '绝不劫持普通用户消息')
+
+  // 真实 compact-checkpoint 与 0.3.0-rc.3 surfaceOp 对象形态均可正常接管
+  const realCheckpoint = {
+    type: 'user/message', seq: 11,
+    data: {
+      source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: '<compacted-summary># 上下文交接\n\n## 最新请求（原话）\n- `#9` 真实文本请求</compacted-summary>' }]
+    }
+  }
+  const matched = t.handoffDefinition.match(realCheckpoint)
+  assert.ok(matched !== null)
+  const state = t.handoffDefinition.start({}, { event: realCheckpoint })
+  assert.equal(state.structured, undefined, '已移除未接线死路径 source.handoff')
+  const viewNode = t.handoffDefinition.buildViewNode({ key: 'k', id: '11', state })
+  assert.equal(viewNode.data.summary, '#9 真实文本请求')
+
+  const rc3ReplaceEvent = {
+    type: 'user/message', seq: 12,
+    surfaceOp: { op: 'replace', range: [1, 10] },
+    data: { content: [{ type: 'text', text: '<compacted-summary># 上下文交接</compacted-summary>' }] }
+  }
+  assert.ok(t.handoffDefinition.match(rc3ReplaceEvent) !== null, '兼容 0.3.0-rc.3 对象形态 surfaceOp.op === replace')
+
+  // parseHandoff：账本/回复里的普通 --- 必须保留，不能截断后续段落；仅停在真实 HANDOFF_FOOTER 的 --- 之前
+  const sample = [
+    '# 上下文交接',
+    '## 最新请求（原话）',
+    '- `#5` 继续',
+    '## 进行中 / 受阻的任务',
+    '- **demo**：说明里自带分割线',
+    '---',
+    '分割线后的补充细节',
+    'Ledger format: anchors use absolute paths.',
+    '## 最近的动作（旧 → 新，按 #编号 用 history 查完整输出）',
+    '- `#8` **pwsh** npm test（失败）：AssertionError: failed',
+    '## 任务起点（首个请求，原话）',
+    '- `#1` 起点',
+    '---',
+    '继续之前先确认三件事：底部收尾指令不应该被吞进任务起点。'
+  ].join('\n')
+  const parsed = t.parseHandoff(sample)
+  assert.match(parsed.rules, /^Ledger format:/)
+  const ledgerSec = t.pickSection(parsed.sections, '进行中')
+  assert.ok(ledgerSec.lines.includes('---'), '账本正文里的 --- 保留')
+  assert.ok(ledgerSec.lines.includes('分割线后的补充细节'), '账本正文 --- 之后内容不丢')
+  const actionsSec = t.pickSection(parsed.sections, '最近的动作')
+  assert.ok(actionsSec !== null, '正文 --- 不会截断后续动作段')
+  const acts = t.parseActions(actionsSec)
+  assert.equal(acts.length, 1)
+  assert.equal(acts[0].isError, true, '解析并保留失败标记')
+  assert.equal(acts[0].text, 'npm test：AssertionError: failed', '同时保留 input 与 head')
+  const originSec = t.pickSection(parsed.sections, '任务起点')
+  assert.ok(originSec !== null, '任务起点段完好')
+  assert.ok(!originSec.lines.join('\n').includes('继续之前先确认三件事'), '--- 之后的 footer 不再污染任务起点')
+
+  // 全局 CSS 精准限定，仅隐藏紧邻 .ccc_root 且含 data-compaction-seq 的重复行（1-3 层容器）
+  const css = t.CSS
+  assert.ok(!css.includes('\n[class*="compactionRow"]{display:none!important}'), '移除全局隐藏官方压缩行')
+  assert.ok(css.includes('*:has(> .ccc_root) + *:has([class*="compactionRow"] [data-compaction-seq])'), '仅隐藏带 data-compaction-seq 的紧邻重复行')
+  assert.ok(css.includes('*:has(> * > * > .ccc_root) + *:has([class*="compactionRow"] [data-compaction-seq])'), '支持三层包装容器')
+
+  // 前端 CFG_SPECS 与后端 FIELD_SPECS 27 项完全深度相等
+  assert.deepStrictEqual(t.CFG_SPECS, FIELD_SPECS, '前端 CFG_SPECS 必须与后端 FIELD_SPECS 100% 一致')
+
+  // 全部 19 个数值控件均配备无损精确数值直输框
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  for (const [field, spec] of Object.entries(FIELD_SPECS)) {
+    if (spec.type !== 'number' && spec.type !== 'integer') continue
+    const idx = src.indexOf("field: '" + field + "'")
+    assert.ok(idx > 0, '找到字段 ' + field)
+    const slice = src.slice(idx, idx + 520)
+    assert.ok(slice.includes('exactValue:'), field + ' 必须配备无损精确数值直输框')
+  }
+  assert.ok(src.includes('chat · 不替换'), '配置面板显式标明不替换纯聊天模式 preset-chat')
+})
+
+test('17. P1-1 安全边界：checkAnchorOnDisk 用 realpath 封堵 symlink/junction 越界读取', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-anchor-root-'))
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-anchor-out-'))
+  try {
+    const secret = join(outside, 'secret.txt')
+    writeFileSync(secret, 'TOP_SECRET_TOKEN_XYZ\n', 'utf8')
+    const linkDir = join(root, 'linked-outside')
+    symlinkSync(outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+    const escapePath = join(linkDir, 'secret.txt')
+    const res = __test.checkAnchorOnDisk({ path: escapePath, match: 'TOP_SECRET_TOKEN_XYZ' }, [root])
+    assert.equal(res.status, 'outside-workspace', '指向工作区外的 junction/symlink 必须被拦截')
+
+    const insideFile = join(root, 'inside.txt')
+    writeFileSync(insideFile, 'SAFE_UNIQUE_ANCHOR\n', 'utf8')
+    const okRes = __test.checkAnchorOnDisk({ path: insideFile, match: 'SAFE_UNIQUE_ANCHOR' }, [root])
+    assert.equal(okRes.status, 'ok', '工作区内真实文件锚点正常通过')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
+  }
+})
+
+test('18. P1-2 动作回查闭环：交接动作 #seq 指向 tool/result 且 history 可读 input', () => {
+  const session = scriptedSession('action-seq-loop')
+  session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '排查测试' }] })
+  const aSeq = session.push('assistant/message', {
+    message: {
+      content: [
+        { type: 'tool-call', id: 'c1', name: 'read', arguments: JSON.stringify({ file_path: 'a.js' }) },
+        { type: 'tool-call', id: 'c2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) }
+      ]
+    }
+  }).seq
+  const r1Seq = session.push('tool/result', { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'line 1' }] } }).seq
+  const r2Seq = session.push('tool/result', { message: { toolCallId: 'c2', isError: true, content: [{ type: 'text', text: 'boom' }] } }).seq
+
+  const built = __test.buildHandoff(session, { maxTokens: 20_000, actions: 12, files: 12 })
+  assert.deepEqual(built.structured.actions.map((a) => a.seq), [r1Seq, r2Seq], '多 tool-call 动作各自指向对应的 tool/result seq')
+  assert.notEqual(built.structured.actions[0].seq, aSeq)
+
+  const rows = __test.historyRowsOf(session)
+  const in1 = __test.readHistoryRow(rows, { seq: r1Seq, field: 'input' })
+  const in2 = __test.readHistoryRow(rows, { seq: r2Seq, field: 'input' })
+  const inAssistant = __test.readHistoryRow(rows, { seq: aSeq, field: 'input' })
+  assert.ok(in1.includes('a.js'), '按动作 #seq 回查 tool/result input 命中入参')
+  assert.ok(in2.includes('npm test'), '按第二个动作 #seq 回查 input 命中入参')
+  assert.ok(inAssistant.includes('npm test') && inAssistant.includes('a.js'), '纯 tool-call 的 assistant/message 同样可按 input 回查')
+})
+
+test('19. P1-3 auto:false 拦截模型切换 compactPressure，且 pre-step 感知 modelSelection', async () => {
+  const engine = Object.create(CodexCompactionEngine.prototype)
+  engine.config = { auto: false, thresholdRatio: 0.8, headroomTokens: 0 }
+  let resetCalls = 0
+  engine.resetWindow = async () => { resetCalls += 1; return { ok: true } }
+  const res = await engine.compactPressure({ session: {} }, { config: { provider: 'p', model: 'm', maxTokens: 1000 } }, undefined, true)
+  assert.equal(res, null, 'auto=false 时模型切换 compactPressure 必须直接放过')
+  assert.equal(resetCalls, 0)
+
+  // pre-step 传入 modelSelection 切换到大窗口模型时，按新模型容量判定，不拿旧小模型误触提醒
+  const hooks = new Map()
+  const ctx = {
+    on: (name, fn) => hooks.set(name, fn),
+    llm: {
+      resolveModelInfo: async (_p, m) => m === 'big' ? { context: { contextWindow: 400_000 }, defaultMaxTokens: 10_000 } : { context: { contextWindow: 100_000 }, defaultMaxTokens: 10_000 }
+    },
+    tokenMeter: { measure: () => ({ totalTokens: 90_000 }) }
+  }
+  const session = scriptedSession('model-selection-switch')
+  session.setHeader({ config: { provider: 'p', model: 'small', maxTokens: 10_000 } })
+  __test.registerBudgetContext(ctx, () => ({ auto: true, thresholdRatio: 0.8, headroomTokens: 0 }), { engine: { autoEnabled: () => true } })
+  const preStep = hooks.get('agent/pre-step')
+  const decision = await preStep({ agent: { session }, signal: undefined, modelSelection: { provider: 'p', model: 'big' } }, async () => ({ kind: 'continue', messages: [] }))
+  assert.equal(decision.messages.length, 0, '切换到 400k 模型后 90k 远未到阈值，不误发提醒')
+})
+
+test('20. P1-4 换窗后阻断旧 usage 锚点回填，防止污染校准比与缓存基线', () => {
+  const state = initialCacheState()
+  noteUsage(state, { inputTokens: 20_000, cacheReadTokens: 150_000 }, 1000, 100_000)
+  const ratioBefore = state.calibration.smoothedRatio
+  assert.ok(ratioBefore > 1.5)
+
+  // 换窗后重置基线，记录换窗代际 seq=55
+  resetWindowCacheBaseline(state, 55)
+  assert.equal(state.awaitingFreshUsage, true)
+  assert.equal(state.lastResetAtSeq, 55)
+
+  // 新窗首个 pre-step 收到换窗前的旧 usage（awaitingFreshUsage 为 true），必须跳过不污染
+  noteUsage(state, { inputTokens: 20_000, cacheReadTokens: 150_000 }, 2000, 5_000, { staleUsage: true })
+  assert.equal(state.calibration.smoothedRatio, ratioBefore, '旧 usage 不得拉歪校准比')
+  assert.equal(state.windowPrefillBaseline, null, '旧 usage 不得假回填首轮 prefill 基线')
+  assert.equal(state.cachedPrefixTokens, 0, '旧 usage 不得假回填缓存前缀')
+  assert.equal(state.awaitingFreshUsage, true)
+
+  // 收到换窗后首个真实响应（atSeq=60 > 55）恢复正常观测
+  noteActivity(state, 3000, 60)
+  noteUsage(state, { inputTokens: 6_000, cacheReadTokens: 0 }, 3000, 5_000)
+  assert.equal(state.awaitingFreshUsage, false)
+  assert.equal(state.windowPrefillBaseline, 6_000)
+})
+
+test('21. P1-5 & P3-9 sync-presets 动态发现、显式排除 chat.patch.yml、安全合并 config、防改名静默与 ASAR 直读', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-sync-'))
+  try {
+    mkdirSync(join(dir, 'presets'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      version: '0.3.0-rc.3',
+      dsh: { bundle: { patch: ['./presets/standard.patch.yml', './presets/chat.patch.yml'] } }
+    }), 'utf8')
+    const makePreset = (id, backend) => [
+      '- insert:',
+      `    - id: ${id}`,
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        plugins:',
+      '          - id: compaction',
+      `            name: ${backend}`,
+      '            config:',
+      '              thresholdRatio: 0.75'
+    ].join('\n')
+    writeFileSync(join(dir, 'presets/standard.patch.yml'), makePreset('preset-standard', BACKEND_FROM), 'utf8')
+    writeFileSync(join(dir, 'presets/chat.patch.yml'), makePreset('preset-chat', BACKEND_FROM), 'utf8')
+
+    const discovered = discoverPresetFiles(dir)
+    assert.deepEqual(discovered.included, ['standard.patch.yml'])
+    assert.deepEqual(discovered.excluded, ['chat.patch.yml'])
+
+    const gen = generatePatch({ webAppDir: dir, injected: { style: 'reset', thresholdRatio: 0.8 } })
+    assert.ok(gen.content.includes('preset-standard'))
+    assert.ok(!gen.content.includes('- id: preset-chat'), '生成补丁不得覆盖纯聊天 preset-chat')
+    assert.ok(gen.content.includes('已显式排除纯聊天模式：chat.patch.yml'))
+    // 原有 config: 块应安全合并而非重复写出两个 config:
+    const stdSection = gen.content.split('# --- 宿主层')[0]
+    assert.equal((stdSection.match(/^        config:/gm) || []).length, 1, '合并已有 config: 块，不产生重复 YAML 键')
+    assert.ok(stdSection.includes('thresholdRatio: 0.8') && stdSection.includes('style: "reset"'))
+
+    // 上游改名压缩后端时立即抛错，绝不静默写出无替换的空补丁
+    writeFileSync(join(dir, 'presets/standard.patch.yml'), makePreset('preset-standard', "'@deepseek-ai/dsh-compaction-v2'"), 'utf8')
+    assert.throws(() => generatePatch({ webAppDir: dir }), /unknown compaction package name/)
+
+    // ASAR 路径拆分与桌面宿主直读验证（本机存在 app.asar 时）
+    assert.deepEqual(splitAsarPath('D:\\a\\app.asar\\dsh\\pkg.json'), { asarFile: 'D:/a/app.asar', innerPath: 'dsh/pkg.json' })
+    const desktopWebApp = 'D:\\soft\\dsh desk\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-web-app'
+    if (existsSync('D:\\soft\\dsh desk\\resources\\app.asar')) {
+      const live = discoverPresetFiles(desktopWebApp)
+      assert.ok(live.excluded.includes('chat.patch.yml'), '实机 app.asar 准确识别并排除 chat.patch.yml')
+      assert.ok(live.included.includes('standard.patch.yml') && live.included.includes('ptc.patch.yml'))
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('22. P2-2/P2-3/P3-5 极小预算硬兜底、拦截 auto-snapshot 保留 ID、坏账本行容错', () => {
+  // P2-3: 拦截保留 task_id auto-snapshot
+  const problems = validateAppend({ task_id: 'auto-snapshot', title: '手工误用', status: 'in_progress', text: 'x', next_step: 'y' }, { entries: [] })
+  assert.ok(problems.some((p) => p.includes('auto-snapshot')), '人工写入保留 task_id auto-snapshot 必须被拒绝')
+
+  // P2-2: 30 条活跃任务在 maxTokens=2000 下不超预算；buildHandoff 在 maxTokens=1000 下守住上限并保任务起点
+  const manyEntries = []
+  for (let i = 1; i <= 30; i += 1) {
+    manyEntries.push(stampEntry({
+      task_id: `task-${i}`,
+      title: `很长的活跃任务标题用于验证预算控制 #${i}`,
+      status: 'in_progress',
+      text: '进展细节 '.repeat(40),
+      next_step: '继续处理下一步 '.repeat(12),
+      done_when: '全部验收项通过'
+    }, { seq: i, ts: i * 1000, window: 1, through: i * 10 }))
+  }
+  const home = renderHome({ window: 2, entries: manyEntries, requests: [] }, { maxTokens: 2000, estimateTokens: __test.estimateTokens })
+  assert.ok(__test.estimateTokens(home) <= 2000, `renderHome 必须守住 2000 token 硬预算，实际 ${__test.estimateTokens(home)}`)
+
+  const tinySession = scriptedSession('tiny-budget')
+  tinySession.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  tinySession.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '核心任务起点锚点' }] })
+  for (let i = 1; i <= 10; i += 1) {
+    tinySession.push('assistant/message', { message: { content: [{ type: 'text', text: '长回复正文 '.repeat(120) }] } })
+  }
+  tinySession.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '最新请求继续' }] })
+  const tiny = __test.buildHandoff(tinySession, { maxTokens: 1000, actions: 12, files: 12 })
+  assert.ok(__test.estimateTokens(tiny.text) <= 1000, `极小预算硬兜底 <= 1000，实际 ${__test.estimateTokens(tiny.text)}`)
+  assert.ok(tiny.text.includes('核心任务起点锚点'), '极小预算下仍保住任务起点')
+
+  // P3-5: readLedger 遇到坏 JSON 行、数组与 anchors:[null] 容错不崩
+  withLedgerHome(() => {
+    const s = scriptedSession('corrupt-ledger')
+    const path = ledgerPath(s)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, [
+      '{broken json line',
+      '[]',
+      JSON.stringify({ seq: 1, ts: 1000, window: 1, task_id: 'ok', title: '有效条目', status: 'in_progress', text: '正常', next_step: '继续', anchors: [null, { path: '/a.js', match: 'x' }] })
+    ].join('\n') + '\n', 'utf8')
+    const loaded = __test.readLedger(s)
+    assert.equal(loaded.length, 1)
+    assert.equal(loaded[0].anchors.length, 1)
+    assert.doesNotThrow(() => renderHome({ window: 2, entries: loaded, requests: [] }))
+  })
+})
+
+test('23. P2-8/P2-9/P2-13 非自指代码编辑不误丢、空账本 gate 拦截、冷却按 step 计数', () => {
+  // P2-8: write/edit 写入含 tools.ledger_append( 的代码正文绝不被误判自指
+  const s = scriptedSession('self-ref-precise')
+  s.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  s.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '编辑测试文件' }] })
+  s.push('assistant/message', {
+    message: {
+      content: [
+        { type: 'tool-call', id: 'w1', name: 'write', arguments: JSON.stringify({ file_path: 'test.js', content: 'await tools.ledger_append({ task_id: "x" })' }) },
+        { type: 'tool-call', id: 'rc1', name: 'run_code', arguments: JSON.stringify({ code: 'const doc = "tools.ledger_append("; await tools.read({ file_path: "a.js" })' }) },
+        { type: 'tool-call', id: 'rc2', name: 'run_code', arguments: JSON.stringify({ code: 'await tools.ledger_append({ task_id: "a" })' }) }
+      ]
+    }
+  })
+  s.push('tool/result', { message: { toolCallId: 'w1', content: [{ type: 'text', text: 'written' }] } })
+  s.push('tool/result', { message: { toolCallId: 'rc1', content: [{ type: 'text', text: 'read ok' }] } })
+  s.push('tool/result', { message: { toolCallId: 'rc2', content: [{ type: 'text', text: 'appended' }] } })
+  const built = __test.buildHandoff(s, { maxTokens: 20_000, actions: 12, files: 12 })
+  const names = built.structured.actions.map((a) => a.name)
+  assert.deepEqual(names, ['write', 'run_code'], '保留 write 和字符串字面量里的 run_code，只过滤真正调用 tools.ledger_append 的 rc2')
+
+  // P2-9: 空账本在工具结果超过 tailSteps 或处于 await-ledger 时拦截
+  withLedgerHome(() => {
+    const gs = scriptedSession('empty-gate-check')
+    gs.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    gs.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '任务' }] })
+    for (let i = 0; i < 4; i += 1) {
+      gs.push('assistant/message', { message: { content: [{ type: 'tool-call', id: 't' + i, name: 'read', arguments: '{}' }] } })
+      gs.push('tool/result', { message: { toolCallId: 't' + i, content: [{ type: 'text', text: 'ok' }] } })
+    }
+    const reason = __test.ledgerGate(gs, 2)
+    assert.ok(typeof reason === 'string' && reason.includes('还没有任何账本记录'), '空账本超步数不再 fail-open')
+
+    // P2-13: stepsSinceCompaction 按 step 计而非 seq 差
+    const digest = __test.sessionDigestOf(gs)
+    assert.equal(digest.stepsSinceCompaction, 4, '4 次 assistant 步记为 4 步而非 10 个事件 seq')
+  })
+})
+
+test('24. P2-10/P2-11/P2-12 跨字段校验对齐、保活缺缓存字段不误续期、中止信号透传', async () => {
+  // P2-10: 前后端跨字段校验完全对齐
+  const bad = { thresholdRatio: 0.7, postTurnRatio: 0.8, hardBufferRatio: 0.7, cacheTtlMs: 60_000, keepaliveAfterMs: 60_000 }
+  const backProblems = validateCrossFieldConfig(bad)
+  assert.equal(backProblems.length, 3)
+  const mod = loadClientModule()
+  const frontProblems = mod.__test.validateClientEdits({ ...mod.__test.CFG_DEFAULTS, ...bad }, Object.keys(bad))
+  assert.equal(frontProblems.length, 3)
+
+  // P2-11: 保活缺 cacheReadTokens 或仅 cacheWriteTokens 不判 hit
+  const prev = initialCacheState()
+  noteUsage(prev, { inputTokens: 20_000, cacheReadTokens: 80_000 }, 1000, 100_000)
+  const missingUsage = evaluateKeepaliveResult(prev, undefined, 2000)
+  assert.equal(missingUsage.ok, false)
+  assert.equal(missingUsage.reason, 'uncertain')
+  const writeOnly = evaluateKeepaliveResult(prev, { inputTokens: 10_000, cacheWriteTokens: 90_000 }, 3000)
+  assert.equal(writeOnly.ok, false)
+  assert.equal(writeOnly.reason, 'full_rewrite')
+  assert.equal(prev.lastCacheBreak?.reason, 'keepalive_full_rewrite')
+
+  // P2-12: signal 已 aborted 时 pre-step 提醒直接跳过不注入
+  const hooks = new Map()
+  const ctx = {
+    on: (name, fn) => hooks.set(name, fn),
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 100_000 }, defaultMaxTokens: 10_000 }) },
+    tokenMeter: { measure: () => ({ totalTokens: 88_000 }) }
+  }
+  const s = scriptedSession('abort-signal')
+  __test.registerBudgetContext(ctx, () => ({ auto: true, thresholdRatio: 0.8, headroomTokens: 0 }), { engine: { autoEnabled: () => true } })
+  const ac = new AbortController()
+  ac.abort()
+  const decision = await hooks.get('agent/pre-step')({ agent: { session: s }, signal: ac.signal }, async () => ({ kind: 'continue', messages: [] }))
+  assert.equal(decision.messages.length, 0, 'signal.aborted 时 pre-step 直接返回不注入')
+})
+
+test('25. P2-5 Fader 草稿输入交互：清空不立即钳制、越界行内报错、Esc 撤回与精确提交', () => {
+  // 用极简同步 React Hook 运行器挂载真实 Fader 验证交互状态机
+  const states = []
+  const refs = []
+  let stateIdx = 0
+  let refIdx = 0
+  const fakeReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState(init) {
+      const idx = stateIdx++
+      if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+      return [states[idx], (v) => { states[idx] = typeof v === 'function' ? v(states[idx]) : v }]
+    },
+    useRef(init) {
+      const idx = refIdx++
+      if (!(idx in refs)) refs[idx] = { current: init }
+      return refs[idx]
+    },
+    useEffect() {}
+  }
+  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  let loaded
+  const fn = new Function('window', source)
+  fn({ __ModuleLoader__: { load(entry) { loaded = entry.factory((id) => { if (id === 'react') return fakeReact; throw new Error(id) }) } } })
+  const { Fader } = loaded.__test
+
+  const findAll = (tree, pred, out = []) => {
+    if (!tree || typeof tree !== 'object') return out
+    if (pred(tree)) out.push(tree)
+    for (const c of (tree.children || []).flat(Infinity)) findAll(c, pred, out)
+    return out
+  }
+
+  const committed = []
+  const render = (val = 0.8) => {
+    stateIdx = 0; refIdx = 0
+    return Fader({
+      field: 'thresholdRatio', label: '触发阈值', display: `${val * 100}%`,
+      min: 5, max: 99, step: 1, raw: val * 100, disabled: false, overridden: false,
+      onChange: () => {},
+      exactValue: val, exactScale: 100, exactInteger: false,
+      onExactChange: (v) => committed.push(v)
+    })
+  }
+
+  let tree = render(0.8)
+  let input = findAll(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  assert.equal(input.props.value, '80')
+
+  // 1) 清空输入：绝不立刻钳制回填成下限或调用 onExactChange
+  input.props.onFocus()
+  input.props.onChange({ target: { value: '' } })
+  tree = render(0.8)
+  input = findAll(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  assert.equal(input.props.value, '', '清空输入保持为空草稿')
+  assert.equal(committed.length, 0, '键入过程不提前触发提交')
+
+  // 2) 输入越界值 120 并失焦：出现行内报错，不调用 onExactChange
+  input.props.onChange({ target: { value: '120' } })
+  input.props.onBlur({ target: { value: '120' } })
+  tree = render(0.8)
+  const errNode = findAll(tree, (n) => n.props?.className === 'ccx_fieldErr')[0]
+  assert.ok(errNode !== undefined, '越界值失焦展示行内报错')
+  assert.equal(committed.length, 0, '越界值不得提交')
+
+  // 3) 按 Escape 恢复当前生效值并清错
+  input = findAll(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  input.props.onKeyDown({ key: 'Escape', target: { value: '120' } })
+  tree = render(0.8)
+  input = findAll(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  assert.equal(input.props.value, '80')
+  assert.equal(findAll(tree, (n) => n.props?.className === 'ccx_fieldErr').length, 0)
+
+  // 4) 输入精细小数 72.5 按 Enter：精准提交 0.725
+  input.props.onChange({ target: { value: '72.5' } })
+  input.props.onKeyDown({ key: 'Enter', target: { value: '72.5' } })
+  assert.deepEqual(committed, [0.725], '合法精细百分比准确换算提交 0.725')
+})

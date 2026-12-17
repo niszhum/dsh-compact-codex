@@ -1,9 +1,11 @@
 # dsh-compact-codex 的 bundle patch —— 由 sync-presets.mjs 生成，请勿手改。
+# 生成来源：@deepseek-ai/dsh-web-app@0.3.0-rc.3
 #
-# 每个 preset 声明行的 config 被完整重述，只把 compression group 里的
+# 每个覆盖的 preset 声明行的 config 被完整重述，只把 compression group 里的
 # compaction-basic 换成 dsh-compact-codex。同组的 command-compact 与
 # tool-result-pruner 保持原样：前者只依赖抽象 seam，会自动跟随新后端；
 # 后者必须留在同一 isolate realm 内，基类要靠 ctx.get('toolResultPruner') 读它。
+# 已显式排除纯聊天模式：chat.patch.yml（preset-chat 保持官方原生配置，不替换为本插件）。
 #
 # dsh 升级后重跑：node ./sync-presets.mjs
 

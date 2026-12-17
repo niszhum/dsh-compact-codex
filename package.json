@@ -1,13 +1,12 @@
 {
   "name": "dsh-compact-codex",
-  "version": "1.9.1",
-  "description": "Codex 风格压缩后端：以可拆卸插件形式替换 dsh 的 ctx.compaction 服务，全局覆盖全部 agent preset。",
+  "version": "2.0.0",
+  "description": "Codex 风格压缩后端：以可拆卸插件形式替换 dsh 的 ctx.compaction 服务，覆盖全部编程与工具型 agent preset（不替换纯聊天模式 preset-chat）。",
   "type": "module",
   "private": true,
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
-    "./preset": "./lib/preset.js",
     "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
@@ -44,14 +43,17 @@
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/dsh": ">=0.3.0-alpha.1",
     "@deepseek-ai/dsh-client-ui-conversation": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-client-ui-settings": ">=0.3.0-alpha.1",
     "@deepseek-ai/dsh-compaction-basic": ">=0.3.0-alpha.1",
     "@deepseek-ai/dsh-llm": ">=0.3.0-alpha.1",
+    "@deepseek-ai/dsh-token-meter": ">=0.3.0-alpha.1",
     "@deepseek-ai/dsh-util-values": ">=0.3.0-alpha.1",
     "@deepseek-ai/schemastery": "^3.19.0"
   },
   "scripts": {
     "sync": "node ./sync-presets.mjs",
-    "test": "node --test test/handoff.test.mjs"
+    "test": "node --test test/handoff.test.mjs test/v2-upgrade.test.mjs"
   },
   "repository": {
     "type": "git",

@@ -6,7 +6,7 @@
 
 loader 的 patch 语义是按 id 寻址、整体替换目标行的 `config`，而 `applyEntryPatches` 的 `buildMap` 只递归 `group: true` 且 `config` 为数组的节点。preset 声明行（`preset-standard`）的 `config` 是对象 `{id, plugins}`、且它不是 group，**所以任何 patch 层都无法按 id 命中它内部的 `compaction-basic` 行**。
 
-唯一可行的做法是把整份 `config.plugins` 原样搬过来、只改那一行。`sync-presets.mjs` 负责这件事：它读官方 bundle 的 preset 文件，把 `- insert:` 下的四空格缩进块反缩进成顶层 entry，并只替换压缩后端的模块名。
+唯一可行的做法是把整份 `config.plugins` 原样搬过来、只改那一行。`sync-presets.mjs` 负责这件事：它动态读取 `@deepseek-ai/dsh-web-app/package.json` 的 `dsh.bundle.patch` 列表（原生支持普通 Node.js 直读桌面 `app.asar` 与已解包目录），**显式排除纯聊天模式 `chat.patch.yml`（`preset-chat`）**，将其余工具型 preset 的 `- insert:` 下四空格缩进块反缩进成顶层 entry，并替换压缩后端模块名（若目标行已有 `config:` 块则安全合并键值；若上游改名压缩后端未命中则立即报错拒绝静默写出空补丁）。
 
 `command-compact` 与 `tool-result-pruner` 保持原样：
 
@@ -24,9 +24,10 @@ loader 的 patch 语义是按 id 寻址、整体替换目标行的 `config`，�
 ```powershell
 $d   = "<repo>\node_modules\@deepseek-ai"
 $src = "<dsh>\resources\app\dsh\node_modules\@deepseek-ai"
-foreach ($p in @("schemastery", "cordis", "dsh-compaction", "dsh-compaction-basic", "dsh-llm",
-                 "dsh-util-values", "dsh-session", "dsh-app-boot", "dsh-home-paths",
-                 "dsh-package-manifest")) {
+foreach ($p in @("schemastery", "cordis", "cosmokit", "dsh-brand", "dsh-compaction",
+                 "dsh-compaction-basic", "dsh-llm", "dsh-scope", "dsh-session", "dsh-timeout",
+                 "dsh-token-meter", "dsh-typert-protocol", "dsh-util-crypto", "dsh-util-values",
+                 "dsh-app-boot", "dsh-home-paths", "dsh-package-manifest")) {
   New-Item -ItemType Junction -Path "$d\$p" -Target "$src\$p" -Force
 }
 ```
@@ -41,9 +42,11 @@ dsh 装到别的路径时，改 `$src` 即可。`node_modules/` 已在 `.gitigno
 
 ```powershell
 node ./sync-presets.mjs
+# 或直接指向桌面端 app.asar（普通 Node.js 即可运行，无需解包）：
+$env:DSH_CHECKOUT = "D:\soft\dsh desk\resources\app.asar\dsh"; node ./sync-presets.mjs
 ```
 
-生成后核对：每个 preset 声明行里压缩后端的模块名应当是 `dsh-compact-codex`；若仍是 `@deepseek-ai/dsh-compaction-basic`，说明 bundle 顺序或生成物需要修正。
+生成后核对：`standard` / `ptc` / `minimal` / `cordis` 四个工具型 preset 声明行里压缩后端的模块名应当是 `dsh-compact-codex`，而纯聊天模式 `chat.patch.yml`（`preset-chat`）被显式排除、不在 `cordis.patch.yml` 中覆写。
 
 Web 编辑器里保存 preset 编辑时也会按 id 覆盖 `preset-standard` 的 `config`，与插件的覆盖行是同一寻址目标。改过之后同样重跑 `sync-presets.mjs` 重新对齐。
 
@@ -81,7 +84,9 @@ run_auto_compact(..., CompactionReason::ContextLimit, CompactionPhase::MidTurn).
 
 **子类不得使用类私有方法。** Cordis 的 ReflectService 会把服务实例包进 Proxy（`cordis/lib/index.js` 里的 `new Proxy(this, ReflectService.handler)`）。Proxy 转发普通属性，但不携带私有方法的 `[[PrivateBrand]]`，所以子类里的 `this.#someMethod()` 会在运行期抛 `Receiver must be an instance of class anonymous`。基类把它归类成 `summary` 失败，`/compact` 只显示那句兜底的 `Compaction could not produce a useful summary.`——真实原因必须去 `compaction/end` 事件的 `error` 字段里找。本插件的辅助逻辑一律写成模块级函数、显式传参。基类不使用私有方法，因此这条约束只作用于子类。
 
-**`Config` 必须自行声明。** 不能沿用基类的 `Config`：Schemastery 会剥离未声明的字段，自有字段到不了构造函数，而且 Cordis 的兼容性准入也会按这份声明校验。基类新增字段时，这里要同步。
+**`Config` 单一真相源与防重复校验。** 所有 27 个可热改字段的范围、步长与默认值统一声明在 `lib/config.js` 的 `FIELD_SPECS` 中，并生成 `buildConfigSchema()`。入口插件 `CodexCompactionPlugin` 挂载 `Config: CODEX_CONFIG_SCHEMA`：若当前 fiber 是根锚点行 `compact-codex-client-anchor` 则只执行 `setupSharedUi` 后直接返回；若为 preset 引擎行则通过不声明 `static Config` 的内部子类 `PrevalidatedCodexEngine` 透传，避免 Cordis 对已包装成 `Volatile` 的配置对象重复执行 Schemastery 校验。
+
+**模块拆分与职责边界（v2.0.0）。** 运行时拆分为 8 个职责单一模块：`config.js`（单一配置源与共享态）、`cache.js`（纯函数缓存/校准/熔断/断链归因）、`ledger.js`（纯函数账本校验/渲染/搜索/经验提炼）、`handoff.js`（PTC 适配/阶梯弹性裁剪/交接拼装）、`reminder.js`（预算静默状态机与后台水位）、`keeper.js`（单一定时器保活/冷换窗/回合尾整理）、`tools.js`（磁盘原子 IO/安全锚点/四工具注册）、`index.js`（薄入口与延迟快照提交）；外加浏览器半侧 `client.js`。孤儿入口 `lib/preset.js` 与导出 `./preset` 已在 v2.0.0 移除。
 
 **JSON Schema 的必填项是顶层 `required` 数组。** 属性里不能带 `required: true`。写成 `defineTool` 那种 schema spec 的形态会被 `assertSupportedJsonSchema` 直接拒掉，报 `unsupported JSON schema: schema.properties.X.required is not supported on type "string"`。
 

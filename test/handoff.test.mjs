@@ -140,7 +140,7 @@ test('换窗前的自动快照记的是工具名与参数，不是结果首行',
 test('自指动作与换窗不进自动快照', () => {
 	const { session } = snapshotSession()
 	const { steps, briefs } = __test.unloggedStepsOf(session, [])
-	assert.equal(steps, 3, '三条工具结果都算未记账：门槛按结果数算，不按摘要数')
+	assert.equal(steps, 1, 'v2.0.0：自指工具（ledger_append/new_context）不再计入未记账步数，避免触发空快照')
 	assert.deepEqual(briefs.map((item) => item.brief), ['bash：node --test'], '只有真正的动作进摘要')
 })
 
@@ -754,7 +754,8 @@ test('new_context 消费阶段失败时，把「窗口没有重置」注入下�
 		const text = JSON.stringify(decision.messages[1])
 		assert.match(text, /new_context failed/)
 		assert.match(text, /NOT reset/)
-		assert.match(text, /summary is not smaller/)
+		assert.match(text, /not smaller than the shadowed content/)
+		assert.doesNotMatch(text, /9 >= 3/, '严守零预算红线：绝不把底层 token 数字拼进模型消息')
 	})
 })
 
@@ -953,7 +954,7 @@ test('readConfigValue：Volatile.get() 取值、未设置回落默认、普通�
 	assert.equal(__test.readConfigValue(undefined, 3600000), 3600000)
 	assert.equal(__test.readConfigValue(false, true), false, '布尔 false 不能被 ?? 吞掉')
 	assert.equal(__test.readConfigValue({ get: () => false }, true), false)
-	assert.deepEqual(__test.UI_CONFIG_FIELDS, ['thresholdRatio', 'headroomTokens', 'auto', 'reminderPrompt', 'ledgerTailSteps', 'newContextCooldownSteps', 'compactionRetries', 'maxOverflowRetries', 'handoffTokens', 'handoffActions', 'handoffFiles', 'coldSwitch', 'cacheTtlMs', 'coldMinTokens', 'keepalive', 'keepaliveAfterMs', 'minCacheReadTokens', 'idleKeepaliveBudget', 'maxConsecutiveFailures', 'checkEveryMs', 'budgetContext', 'budgetRefreshMs'])
+	assert.deepEqual(__test.UI_CONFIG_FIELDS, ['thresholdRatio', 'headroomTokens', 'auto', 'reminderPrompt', 'ledgerTailSteps', 'newContextCooldownSteps', 'compactionRetries', 'maxOverflowRetries', 'calibrateEstimate', 'bodyAfterPrefix', 'postTurnSwitch', 'postTurnRatio', 'hardBufferRatio', 'handoffTokens', 'handoffActions', 'handoffFiles', 'coldSwitch', 'cacheTtlMs', 'coldMinTokens', 'keepalive', 'keepaliveAfterMs', 'minCacheReadTokens', 'idleKeepaliveBudget', 'maxConsecutiveFailures', 'checkEveryMs', 'budgetContext', 'budgetRefreshMs'])
 })
 
 test('锚点行发布的全局即时值随 volatile 更新，非锚点实例不发布也不清空', () => {
@@ -1012,7 +1013,7 @@ test('客户端纯函数：方向 C 交接卡解析 #编号/#窗口/动作/文�
 	assert.equal(t.CFG_DEFAULTS.ledgerTailSteps, 25)
 	assert.equal(t.CFG_DEFAULTS.checkEveryMs, 15000)
 	assert.equal(t.CFG_DEFAULTS.reminderPrompt, __test.THRESHOLD_REMINDER_TEXT, '客户端默认提示词与 Host 默认逐字一致')
-	assert.equal(Object.keys(t.CFG_DEFAULTS).length, 22, '面板默认表覆盖全部即时字段')
+	assert.equal(Object.keys(t.CFG_DEFAULTS).length, 27, '面板默认表覆盖全部 27 个即时字段')
 	assert.equal(t.ANCHOR_ENTRY_ID, 'compact-codex-client-anchor')
 	assert.deepEqual(mod.inject, ['slots', 'uiConversation'], 'configForms 走可选注入，不拖累交接卡激活')
 })
@@ -1036,7 +1037,7 @@ test('客户端纯函数：最近动作按 Host 真实格式解析，裸行不�
 	assert.ok(actions[0].text.includes('await page.goto('))
 	assert.equal(actions[0].raw, undefined, '真实格式必须走结构化分支，不能被当成 raw 交给 inline 拆成多列')
 	assert.deepEqual(actions[1], { seq: '1917', tool: 'run_code', text: 'ledger_append：post-restart-verify' }, '旧格式向后兼容')
-	assert.deepEqual(actions[2], { seq: '88', tool: 'pwsh', text: '{"command":"npm test"}（失败）：Exit code 1' })
+	assert.deepEqual(actions[2], { seq: '88', tool: 'pwsh', isError: true, text: '{"command":"npm test"}：Exit code 1' })
 	assert.deepEqual(actions[3], { raw: '一条没有编号的裸行 **粗体** 尾巴' })
 	const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 	assert.ok(source.includes('.ccc_acts li>span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'), '动作文本必须约束在单行省略的 span 内')
@@ -1156,7 +1157,7 @@ test('即时配置：UI_CONFIG_FIELDS 的每个字段都出现在当前生效配
 	assert.equal(live.thresholdRatio, 0.5)
 	assert.equal(live.headroomTokens, 10_000)
 	assert.equal(live.ledgerTailSteps, 25)
-	assert.equal(live.handoffTokens, 15_000)
+	assert.equal(live.handoffTokens, 20_000)
 	assert.equal(live.handoffActions, 12)
 	assert.equal(live.handoffFiles, 12)
 	const spec = __test.resolveBudgetSpec(live, { provider: 'p', model: 'm' }, 100_000, 20_000)
@@ -1237,7 +1238,7 @@ test('即时配置：ledgerGate 的未记账步数上限随手传入的值收放
 	})
 })
 
-test('客户端配置面板：22 个即时字段都有控件，提示词文本域走同一保存通道', () => {
+test('客户端配置面板：27 个即时字段都有控件，提示词文本域走同一保存通道', () => {
 	const t = loadClientModule().__test
 	assert.deepEqual(Object.keys(t.CFG_DEFAULTS).sort(), [...__test.UI_CONFIG_FIELDS].sort(), '客户端默认表与 Host 即时字段一一对应')
 	const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
@@ -1245,7 +1246,7 @@ test('客户端配置面板：22 个即时字段都有控件，提示词文本�
 	assert.ok(source.includes("h('div', { className: 'ccx_readouts' }, readoutRatio, readoutTtl, readoutFloor, readoutKeep)"), '读数扩为四块：阈值 / TTL / 下限 / 保活预算')
 	assert.ok(source.includes("h('div', { className: 'ccx_console' }, preMod, coldMod, floorMod, keepMod, auxMod)"), '压前与换窗模块排在控制台首位')
 	assert.ok(!source.includes('不在此页') && !source.includes('modelPolicies'), '面板不写管不到的字段与不生效的字段')
-	assert.ok(source.includes('压缩引擎 v1.9.1'))
+	assert.ok(source.includes('压缩引擎 v2.0.0'))
 	assert.ok(source.indexOf("var ratioPct = Math.round(valueOf('thresholdRatio') * 100)") < source.indexOf("var readoutRatio = h('div'"), '读数用到的比例值必须在读数构造之前求值，var 提升不能让它变成 undefined')
 	assert.ok(source.includes("className: 'ccx_mod ccx_modWarn ccx_modWide'"), '保活模块横跨整行，控制台各行为满宽')
 	assert.ok(source.includes("h('label', { htmlFor: 'ccx-reminderPrompt' }, '到点提醒提示词 · REMINDER PROMPT'"), '提示词有中文在前的字段标签')
@@ -1287,7 +1288,7 @@ test('即时配置：reminderPrompt 即时热生效，空白回落默认，构�
 		const saved = __test.uiState.values
 		try {
 			__test.uiState.values = {}
-			assert.equal(__test.UI_CONFIG_FIELDS.length, 22)
+			assert.equal(__test.UI_CONFIG_FIELDS.length, 27)
 			assert.ok(__test.UI_CONFIG_FIELDS.includes('reminderPrompt'))
 			assert.throws(() => new CodexCompactionEngine({}, { reminderPrompt: '   ' }), /reminderPrompt 必须是非空字符串/)
 			assert.throws(() => new CodexCompactionEngine({}, { reminderPrompt: '' }), /reminderPrompt 必须是非空字符串/)

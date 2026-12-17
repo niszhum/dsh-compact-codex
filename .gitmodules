@@ -1,0 +1,3 @@
+[submodule "plugins/dsh-llm-antigravity-acp"]
+	path = plugins/dsh-llm-antigravity-acp
+	url = https://github.com/niszhum/dsh-llm-antigravity-acp.git

@@ -13,3 +13,6 @@ _*
 
 # Playwright MCP 的页面快照与控制台日志（调试产物）
 .playwright-mcp/
+
+# 本地设计预览与过程素材（不入库）
+.design-preview/

@@ -80,10 +80,10 @@ test('交接信息的账本段先给出记账硬规则，账本为空时不附�
 	const withLedger = __test.assembleHandoff(session, { ...options, ledger: '当前是第 2 个窗口。\n\n## 进行中 / 受阻的任务\n- **t1**：任务（进行中）' })
 	assert.ok(withLedger.includes(__test.LEDGER_FORMAT_RULES), '有账本时附上记账规则')
 	assert.ok(withLedger.indexOf(__test.LEDGER_FORMAT_RULES) < withLedger.indexOf('## 进行中 / 受阻的任务'), '规则句排在账本主页之前')
-	assert.match(__test.LEDGER_FORMAT_RULES, /anchors use absolute paths/)
-	assert.match(__test.LEDGER_FORMAT_RULES, /exactly once in that file/)
-	assert.match(__test.LEDGER_FORMAT_RULES, /at most 1500 characters/)
-	assert.match(__test.LEDGER_FORMAT_RULES, /successful tool\/result/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /at most 3000 characters/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /successful tool\/result or PTC tool/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /auto-link the latest successful tool result/)
+	assert.match(__test.LEDGER_FORMAT_RULES, /anchors are optional/)
 	const withoutLedger = __test.assembleHandoff(session, options)
 	assert.ok(!withoutLedger.includes(__test.LEDGER_FORMAT_RULES), '账本为空时不附无主的规则句')
 })
@@ -116,9 +116,12 @@ test('PTC 写路径能进文件工作集，读路径不进去', () => {
 })
 
 test('done_when 的校验、落盘、继承与渲染', () => {
-	const context = { entries: [], eventAt: () => ({ type: 'tool/result', data: { message: { isError: false } } }), isUserMessage: () => true, maxTextChars: 1500, checkAnchor: () => 'ok' }
+	const context = { entries: [], eventAt: () => ({ type: 'tool/result', data: { message: { isError: false } } }), isUserMessage: () => true, maxTextChars: 3000, checkAnchor: () => 'ok' }
 	assert.ok(validateAppend({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'y', done_when: 1 }, context).some((p) => p.includes('done_when')))
-	assert.ok(validateAppend({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'y', done_when: 'z'.repeat(401) }, context).some((p) => p.includes('done_when')))
+	const prepLong = __test.prepareAppend({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'y', done_when: 'z'.repeat(650) }, context)
+	assert.deepEqual(prepLong.problems, [], 'done_when 超 600 字符改为软截断保存，不再整条拒收')
+	assert.ok(prepLong.normalized.done_when.length <= 600, '软截断后长度不超过 600')
+	assert.ok(prepLong.notices.some((n) => n.includes('done_when')), '软截断在 notices 中提示')
 	const entry = stampEntry({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'y', done_when: '所有测试绿且抖动参数已定' }, { seq: 1, ts: 100, window: 2, through: 50 })
 	assert.equal(tasksOf([entry])[0].doneWhen.value, '所有测试绿且抖动参数已定')
 	const home = renderHome({ window: 2, entries: [entry], requests: [] }, { maxTokens: 8000, estimateTokens: __test.estimateTokens })
@@ -860,7 +863,7 @@ test('账本工具描述补齐记账硬规则与 ledger_read 视图口径，anch
 	__test.registerLedgerTools(ctx)
 	const append = registered.find((t) => t.name === 'ledger_append')
 	const read = registered.find((t) => t.name === 'ledger_read')
-	for (const rule of ['绝对路径', '逐字出现且只出现一次', '最多 1500 字符', '成功的 tool/result', '最多 400 字符', 'note 可选']) {
+	for (const rule of ['最多 3000 字符', '最多 600 字符', 'PTC 内层工具', '自动关联', '相对路径或绝对路径', 'note 可选']) {
 		assert.ok(append.description.includes(rule), 'ledger_append 描述缺规则：' + rule)
 	}
 	assert.deepEqual(append.parameters.properties.anchors.items.required, ['path', 'match'], 'anchors.note 与校验函数一致按可选处理')
@@ -1434,7 +1437,7 @@ test('客户端配置面板：工作时机时间线只讲清哪一步提醒、�
 })
 
 test('默认提醒提示词逐字为给定的纯动作英文并含记账硬规则，且不含压缩状态播报', () => {
-	const expected = 'Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Ledger format: anchors use absolute paths and a snippet that appears exactly once in that file; one text is at most 1500 characters; status done requires evidence = the #seq of a successful tool/result (not a step or compaction id). Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.'
+	const expected = 'Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (pass evidence = #seq of the successful tool result proving it, or omit evidence to auto-link the latest one), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Ledger format: one text is at most 3000 characters (longer text is truncated); status done accepts #seq of a successful tool/result or PTC tool as evidence, or omit evidence to auto-link the latest successful tool result; anchors are optional (workspace-relative or absolute paths) and only needed for code locations you will edit next. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.'
 	assert.equal(__test.THRESHOLD_REMINDER_TEXT, expected, 'Host 默认文案逐字一致')
 	const t = loadClientModule().__test
 	assert.equal(t.CFG_DEFAULTS.reminderPrompt, expected, '客户端默认文案逐字一致')

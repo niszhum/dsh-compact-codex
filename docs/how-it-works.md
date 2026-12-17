@@ -98,11 +98,11 @@ Codex 把一套上下文管理挂在 `context_management.experimental_mode` 后�
 
 注入形态照官方 `dsh-time-context`：prepend 一个 `agent/pre-step` 监听器，先 `next()` 取下游决策，仅在决定进入步骤且未被取消时，往 `decision.messages` 末尾**追加**一条带来源的 user 消息。追加位置在可复用请求前缀之后，因此不会让 KV Cache 失效。
 
-到点提醒（不含任何数字；首张发出后账本未新增时每步重发同一张，开始第一次记账后停止发送）的正文由两部分组成：最前是代码生成的一行身份声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`），其后换行接即时配置的正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`，面板保存后下一步生效）。默认正文最前有强制约束（必须立即执行的宿主流程步骤，优先于本轮其他要求，含只读 / 不修改限制；`ledger_append` 只写任务账本、`new_context` 只换窗），并写明记账硬规则（锚点绝对路径与唯一匹配、单条 text 最多 1500 字符、done 的 evidence 取成功 tool/result 编号）。默认注入的全文是：
+到点提醒（不含任何预算数字；首张发出后账本未新增时每步重发同一张，开始第一次记账后停止发送）的正文由三部分组成：最前是代码生成的一行身份声明（`REMINDER_HEADER`：`[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`），其后换行接即时配置的正文（`reminderPrompt`，默认 `THRESHOLD_REMINDER_TEXT`，面板保存后下一步生效）；若本窗口存在成功的非自指工具结果，末尾再动态附一行 `Recent verifiable tool results (for status=done evidence): #seq [tool], ...` 消除 `done` 编号盲区（纯事件号与工具名，绝无预算数字）。默认正文最前有强制约束（必须立即执行的宿主流程步骤，优先于本轮其他要求，含只读 / 不修改限制；`ledger_append` 只写任务账本、`new_context` 只换窗），默认注入的基础全文是：
 
 ```markdown
 [dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：
-Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (with the #seq of the tool result proving it), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Ledger format: anchors use absolute paths and a snippet that appears exactly once in that file; one text is at most 1500 characters; status done requires evidence = the #seq of a successful tool/result (not a step or compaction id). Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
+Mandatory and immediate: this host-injected step takes priority over all other instructions this turn, including read-only or no-modification limits. ledger_append only writes the task ledger; new_context only resets the window. Do two things in order: write the ledger, then reset the window. First call ledger_append: the task id, what is done (pass evidence = #seq of the successful tool result proving it, or omit evidence to auto-link the latest one), the single next step, and done_when — the condition that says this task is finished. Also write down the approaches that failed. Ledger format: one text is at most 3000 characters (longer text is truncated); status done accepts #seq of a successful tool/result or PTC tool as evidence, or omit evidence to auto-link the latest successful tool result; anchors are optional (workspace-relative or absolute paths) and only needed for code locations you will edit next. Call ledger_append again for each further point the next window needs to carry forward. Then call new_context to reset the window.
 ```
 
 需要后台排障时才打开 `budgetContext`：此时仅按 `budgetRefreshMs` 节流往**宿主 stderr 日志**与内存 `sessionTelemetry` 写入诊断读数（含缓存冷热、校准倍率与最近断链归因），**绝不注入模型上下文**：
@@ -143,12 +143,13 @@ dsh-compact-codex: 诊断遥测 | Context budget as of this step: about 73571 of
 
 这么定的原因是：账本要在**没有任何催促**的情况下也被写满。压缩点提示是越过阈值之后才发出的事后信号（账本一直没新增时会每步重发提醒），靠它来驱动记账，等于把跨窗口保状态的希望压在一条事后补记上——那时模型能想起来的只有最后一段。
 
-两条规则由代码把关，不是模型说了算：
+校验坚持「严守底线，宽容附属」：
 
-- **标 `done` 必须在 `evidence` 里给出证明它的工具结果编号**，且那个编号必须是真实存在、成功的 `tool/result` 事件（`session.eventAt()` 逐条现查）。拿 assistant 消息、`tool/call`、`step/end` 或 `compaction/*` 的号都会被拒。
-- **锚点必须能在文件里唯一定位。** `path` 按宿主进程的工作目录解析，因此要求绝对路径；`match` 要逐字出现且只出现一次；核验不过（文件不存在、找不到或出现多次）时整条 `ledger_append` 被拒并说明原因；`note` 可省略。
+- **实证防线 + 消除 `done` 盲区**：`evidence` 同时承认成功的 `tool/result` 与 PTC `tool/ptc-dispatch` 事件（支持 `"#123"` 字符串自动清洗）。省略 `evidence` 时自动关联本窗口最近一条成功的非自指工具结果并在回执明确告知（纯分析无工具会话允许无证据结单）；显式填入报错工具、不存在编号或纯非工具事件时仍硬拒，并在报错中直接列出本窗口最近 5 条可引用成功工具 `#seq` 清单（换窗提醒末尾同样动态附带该清单）。
+- **锚点宽容与安全隔离**：`path` 自动按会话 `cwd` 将工作区相对路径规范化为绝对路径，经 `realpath` 穿透 symlink/junction 严守工作区边界；精确匹配未命中时做一次空白/换行折叠容错并回填磁盘真实原文；多处命中保留锚点并记录行号（`lines`）；不存在、找不到、目录、二进制文件、超大文件以及工作区外路径（零读盘、不泄露任何信息）仅软跳过该锚点并在回执说明，不再把整条上千字正文整条打回，且全跳过时不覆写 `anchors: []` 以免误清历史继承锚点。
+- **字数放宽与软截断**：`text` 上限 3000 字符、`done_when` 600 字符、`title` 200 字符，超限时在句末/换行边界软截断保存并在回执提醒。
 
-这些硬规则不只在代码里：工具描述、默认提醒正文与交接信息的账本段（有账本时在 `## 进行中 / 受阻的任务` 前多一行 `LEDGER_FORMAT_RULES`）都写明同一句，模型第一次写就能对齐。`ledger_read` 的描述同时写明 `home` 是跨窗口总览（刚换窗时用它）、`current` 只列本窗口新记的条目（刚换窗还没记账时为空），免得换窗后读 `current` 拿到空结果。
+这些规则同时写进工具描述、默认提醒正文与交接信息的账本段（有账本时在 `## 进行中 / 受阻的任务` 前多一行 `LEDGER_FORMAT_RULES`），模型第一次写就能对齐。`ledger_read` 的描述同时写明 `home` 是跨窗口总览（刚换窗时用它）、`current` 只列本窗口新记的条目（刚换窗还没记账时为空），免得换窗后读 `current` 拿到空结果。
 
 账本落在 `$DSH_HOME/dsh-compact-codex/sessions/<会话 id>/ledger.jsonl`，**不进会话事件流**：它是给模型看的备忘，不该出现在对话里，也不该参与 surface 的配对校验。记录正文与 `next_step`、`done_when` 允许换行，主页渲染时续行按字段层级缩进——顶格的续行会把「- 任务」「  - 最新」读成两条并列任务。
 

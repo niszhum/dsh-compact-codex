@@ -390,10 +390,12 @@ test('10. 磁盘锚点安全边界（禁越界/超大文件）与行号纠错提
     // validateAppend 校验空白字段与行号提示透出
     const probs1 = validateAppend({ task_id: '   ', title: '   ', status: 'in_progress', text: '   ' }, {})
     assert.ok(probs1.length >= 3, '空白 task_id / title / text 均被拒绝')
-    const probs2 = validateAppend({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'n', anchors: [{ path: f, match: 'function dup() {}' }] }, {
+    const prep2 = __test.prepareAppend({ task_id: 't1', title: 'T', status: 'in_progress', text: 'x', next_step: 'n', anchors: [{ path: f, match: 'function dup() {}' }] }, {
       checkAnchor: (a) => __test.checkAnchorOnDisk(a, [dir])
     })
-    assert.ok(probs2.some((p) => p.includes('L2、L4')), 'ambiguous 提示包含具体命中行号')
+    assert.deepEqual(prep2.problems, [], 'ambiguous 锚点降级保留，不再整条拒收')
+    assert.ok(prep2.notices.some((p) => p.includes('L2、L4')), 'ambiguous 提示在 notices 中包含具体命中行号')
+    assert.deepEqual(prep2.normalized.anchors[0].lines, [2, 4], '保留的 ambiguous 锚点记录命中行号')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -960,4 +962,218 @@ test('25. P2-5 Fader 草稿输入交互：清空不立即钳制、越界行内�
   input.props.onChange({ target: { value: '72.5' } })
   input.props.onKeyDown({ key: 'Enter', target: { value: '72.5' } })
   assert.deepEqual(committed, [0.725], '合法精细百分比准确换算提交 0.725')
+})
+
+test('26. 锚点容错治理：相对路径自动解析、空白容错、多命中保留行号、失效/二进制/目录软跳过不误清历史锚点、越界仍硬拒', async () => {
+  await withLedgerHome(async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-anchor-flex-'))
+    try {
+      const sub = join(dir, 'lib')
+      mkdirSync(sub, { recursive: true })
+      const srcFile = join(sub, 'demo.js')
+      writeFileSync(srcFile, [
+        'export function   greet(name) {',
+        '  return  `hi ${name}`',
+        '}',
+        'const dup = 1',
+        'const dup = 1'
+      ].join('\r\n'), 'utf8')
+      const binFile = join(sub, 'pic.webp')
+      writeFileSync(binFile, Buffer.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]))
+
+      const session = scriptedSession('anchor-flex')
+      session.cwd = dir
+      session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text' , text: '改代码' }] })
+      let appendTool
+      __test.registerLedgerTools({ on() {}, inject: (_s, cb) => cb({ tools: { register: (t) => { if (t.name === 'ledger_append') appendTool = t } } }) })
+
+      // 1) 相对路径 + 空白/换行折叠 + ambiguous + 二进制/目录/不存在/不匹配混合 -> 一次通过！
+      const res1 = await appendTool.execute({
+        task_id: 't-flex',
+        title: '相对路径与容错测试',
+        status: 'in_progress',
+        text: '定位完成',
+        next_step: '修改 greet 函数',
+        anchors: [
+          { path: 'lib/demo.js', match: 'export function greet(name) { return `hi ${name}` }', note: '空白折叠命中' },
+          { path: 'lib/demo.js', match: 'const dup = 1', note: '多处命中' },
+          { path: 'lib/pic.webp', match: 'webp', note: '二进制图片' },
+          { path: 'lib', match: 'demo.js', note: '目录误当文件' },
+          { path: 'lib/nope.js', match: 'x', note: '不存在' },
+          { path: 'lib/demo.js', match: 'completely missing token', note: '原文不匹配' }
+        ]
+      }, { agent: { session }, cwd: dir })
+      assert.match(res1.detail, /已记录 #L1/)
+      assert.match(res1.detail, /空白格式规范化/)
+      assert.match(res1.detail, /L4、L5/)
+      assert.match(res1.detail, /二进制文件/)
+      assert.match(res1.detail, /不是普通源码文件/)
+      assert.match(res1.detail, /文件不存在/)
+      assert.match(res1.detail, /找不到 match 原文/)
+
+      const stored1 = __test.readLedger(session)
+      assert.equal(stored1.length, 1)
+      assert.equal(stored1[0].anchors.length, 2, '只保留有效的 2 个锚点，其余 4 个失效锚点软跳过')
+      assert.equal(stored1[0].anchors[0].path, srcFile, '相对路径已规范化为绝对路径落盘')
+      assert.ok(stored1[0].anchors[0].match.includes('export function   greet'), '空白容错已回填磁盘真实原文')
+      assert.deepEqual(stored1[0].anchors[1].lines, [4, 5], '多命中锚点保留行号')
+      const home = renderHome({ window: 1, entries: stored1, requests: [] }, { maxTokens: 8000, estimateTokens: __test.estimateTokens })
+      assert.match(home, /L4、L5/, '账本主页展示多命中锚点行号')
+
+      // 2) 第二条若只传失效锚点，全部软跳过但绝不误清空第一条继承来的有效锚点
+      await appendTool.execute({
+        task_id: 't-flex',
+        title: '相对路径与容错测试',
+        status: 'in_progress',
+        text: '继续推进',
+        next_step: '补测试',
+        anchors: [{ path: 'lib/ghost.js', match: 'abc' }]
+      }, { agent: { session }, cwd: dir })
+      const stored2 = __test.readLedger(session)
+      assert.equal(stored2[1].anchors, undefined, '全部跳过时不得写 anchors: [] 以免误清历史锚点')
+      assert.equal(tasksOf(stored2)[0].anchors.value.length, 2, '历史有效锚点被完整继承')
+
+      // 3) 显式传 anchors: [] 依然执行清空语义
+      await appendTool.execute({
+        task_id: 't-flex',
+        title: '相对路径与容错测试',
+        status: 'in_progress',
+        text: '清锚点',
+        next_step: '收尾',
+        anchors: []
+      }, { agent: { session }, cwd: dir })
+      assert.equal(tasksOf(__test.readLedger(session))[0].anchors, undefined, '显式 anchors: [] 正常清空')
+
+      // 4) 相对路径越界 ../../etc/passwd：checkAnchorOnDisk 绝不读盘且返回 outside-workspace，ledger_append 零泄露软跳过该锚点、正文正常落盘
+      assert.equal(__test.checkAnchorOnDisk({ path: '../../etc/passwd', match: 'root' }, [dir], { cwd: dir }).status, 'outside-workspace')
+      const outRes = await appendTool.execute({
+        task_id: 't-flex',
+        title: '越界探测',
+        status: 'in_progress',
+        text: '越界',
+        next_step: '无',
+        anchors: [{ path: '../../etc/passwd', match: 'root' }]
+      }, { agent: { session }, cwd: dir })
+      assert.match(outRes.detail, /不在当前工作区范围内，已跳过磁盘校验/)
+      const storedOut = __test.readLedger(session)
+      assert.equal(storedOut[storedOut.length - 1].anchors, undefined, '工作区外锚点绝不落盘')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('27. evidence 治理：承认 PTC tool/ptc-dispatch、done 省略自动关联最新成功工具、无工具会话放行、显式错填硬拒并附候选列表', async () => {
+  await withLedgerHome(async () => {
+    const session = scriptedSession('evidence-ptc-auto')
+    const uSeq = session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '跑完测试并结单' }] }).seq
+    const aSeq = session.push('assistant/message', {
+      message: { content: [{ type: 'tool-call', id: 'c1', name: 'pwsh', arguments: '{"command":"npm test"}' }, { type: 'tool-call', id: 'c2', name: 'ledger_read', arguments: '{}' }] }
+    }).seq
+    const okResultSeq = session.push('tool/result', { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'pass 84' }] } }).seq
+    const selfRefSeq = session.push('tool/result', { message: { toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'home' }] } }).seq
+    const ptcOkSeq = session.push('tool/ptc-dispatch', { name: 'edit', arguments: { file_path: 'lib/ledger.js' }, isError: false, content: [{ type: 'text', text: 'ok' }] }, { surface: false }).seq
+    const ptcErrSeq = session.push('tool/ptc-dispatch', { name: 'pwsh', arguments: { command: 'bad' }, isError: true, content: [{ type: 'text', text: 'fail' }] }, { surface: false }).seq
+
+    let appendTool
+    __test.registerLedgerTools({ on() {}, inject: (_s, cb) => cb({ tools: { register: (t) => { if (t.name === 'ledger_append') appendTool = t } } }) })
+
+    // 1) PTC 成功的 tool/ptc-dispatch 直接被承认为合法 evidence
+    const r1 = await appendTool.execute({ task_id: 't-ptc', title: 'PTC 证据', status: 'done', text: '完成', evidence: [ptcOkSeq] }, { agent: { session } })
+    assert.match(r1.detail, /已记录 #L1/)
+    assert.deepEqual(__test.readLedger(session)[0].evidence, [ptcOkSeq])
+
+    // 2) done 省略 evidence -> 自动关联本窗口最近一条非自指成功工具（跳过 selfRefSeq 与报错 ptcErrSeq，精准选 ptcOkSeq）
+    const r2 = await appendTool.execute({ task_id: 't-auto', title: '自动关联', status: 'done', text: '完成' }, { agent: { session } })
+    assert.match(r2.detail, new RegExp(`自动关联.*#${ptcOkSeq}.*\[edit\]`))
+    assert.deepEqual(__test.readLedger(session)[1].evidence, [ptcOkSeq])
+
+    // 3) 混入合法编号 + 非工具杂项（assistant/message）-> 自动滤除杂项并保留有效证据
+    const r3 = await appendTool.execute({ task_id: 't-mix', title: '滤除杂项', status: 'done', text: '完成', evidence: [okResultSeq, aSeq] }, { agent: { session } })
+    assert.match(r3.detail, /已忽略无效 evidence/)
+    assert.deepEqual(__test.readLedger(session)[2].evidence, [okResultSeq])
+
+    // 4) 显式传报错工具（ptcErrSeq）或纯非工具事件（uSeq/aSeq）-> 硬拒，并在报错里直接附带可引用的候选 #seq 清单
+    await assert.rejects(
+      () => appendTool.execute({ task_id: 't-err', title: '报错证据', status: 'done', text: '完成', evidence: [ptcErrSeq] }, { agent: { session } }),
+      (err) => err.message.includes('报错的工具结果') && err.message.includes(`#${ptcOkSeq} [edit]`) && !err.message.includes(`#${selfRefSeq}`)
+    )
+    await assert.rejects(
+      () => appendTool.execute({ task_id: 't-wrong', title: '非工具证据', status: 'done', text: '完成', evidence: [uSeq] }, { agent: { session } }),
+      (err) => err.message.includes('不是工具结果') && err.message.includes(`#${okResultSeq} [pwsh]`)
+    )
+
+    // 5) 纯分析无工具会话：done 省略 evidence 允许落盘并提示
+    const cleanSession = scriptedSession('evidence-no-tools')
+    cleanSession.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '直接回答问题' }] })
+    const rClean = await appendTool.execute({ task_id: 't-qa', title: '纯问答结单', status: 'done', text: '已解答' }, { agent: { session: cleanSession } })
+    assert.match(rClean.detail, /按无工具结论记为 done/)
+    assert.equal(__test.readLedger(cleanSession)[0].status, 'done')
+    assert.equal(__test.readLedger(cleanSession)[0].evidence, undefined)
+  })
+})
+
+test('28. text(3000) / done_when(600) / title(200) 超长软截断与代理对安全，及字符串 #seq 清洗', () => {
+  const ctx = {
+    entries: [],
+    eventAt: (seq) => (seq === 42 ? { type: 'tool/ptc-dispatch', data: { isError: false } } : undefined),
+    isUserMessage: () => true,
+    checkAnchor: () => ({ status: 'ok' })
+  }
+  // 2800 字 text 在 3000 新上限内直接通过、无截断提示
+  const within = __test.prepareAppend({ task_id: 't-ok', title: 'T', status: 'done', text: '甲'.repeat(2800), evidence: ['#42'] }, ctx)
+  assert.deepEqual(within.problems, [])
+  assert.deepEqual(within.normalized.evidence, [42], '字符串 "#42" 自动清洗为整数 42')
+  assert.equal(within.notices.length, 0)
+
+  // 3400 字（含句号与 emoji 代理对）触发句末软截断，不报错、不切碎代理对
+  const longText = '这一段描述关键细节。'.repeat(290) + '🚀'.repeat(300)
+  const clipped = __test.prepareAppend({
+    task_id: 't-long',
+    title: '长标题'.repeat(100),
+    status: 'in_progress',
+    text: longText,
+    next_step: '继续',
+    done_when: '验收条件。'.repeat(150)
+  }, ctx)
+  assert.deepEqual(clipped.problems, [])
+  assert.ok(clipped.normalized.text.length <= 3000)
+  assert.ok(clipped.normalized.title.length <= 200)
+  assert.ok(clipped.normalized.done_when.length <= 600)
+  assert.equal(clipped.notices.length, 3)
+  // 验证软截断没有留下孤立高代理码元
+  const tailCode = clipped.normalized.text.charCodeAt(clipped.normalized.text.length - 2)
+  assert.ok(tailCode < 0xd800 || tailCode > 0xdbff, '截断点不切碎 UTF-16 代理对')
+})
+
+test('29. 换窗提醒动态附带本窗口最近可引用成功工具 #seq（消盲且严禁暴露任何预算数字）', async () => {
+  await withLedgerHome(async () => {
+    const session = scriptedSession('reminder-recent-tools')
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '做重构' }] })
+    session.push('assistant/message', {
+      message: { content: [{ type: 'tool-call', id: 'c1', name: 'pwsh', arguments: '{"command":"node --test"}' }, { type: 'tool-call', id: 'c2', name: 'ledger_read', arguments: '{}' }] }
+    })
+    const pwshSeq = session.push('tool/result', { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'ok' }] } }).seq
+    const selfSeq = session.push('tool/result', { message: { toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'ledger' }] } }).seq
+    const ptcSeq = session.push('tool/ptc-dispatch', { name: 'apply_patch', arguments: { input: '...' }, isError: false, content: [{ type: 'text', text: 'ok' }] }, { surface: false }).seq
+    const failSeq = session.push('tool/ptc-dispatch', { name: 'pwsh', arguments: { command: 'exit 1' }, isError: true, content: [{ type: 'text', text: 'err' }] }, { surface: false }).seq
+
+    let handler
+    const ctx = {
+      on(ev, fn) { if (ev === 'agent/pre-step') handler = fn },
+      llm: { resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 10_000 }) },
+      tokenMeter: { measure: () => ({ totalTokens: 170_000 }) }
+    }
+    __test.registerBudgetContext(ctx, { thresholdRatio: 0.8, headroomTokens: 0, hardBufferRatio: 0.94 })
+    const d1 = await handler({ agent: { session }, signal: {} }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(d1.messages.length, 1)
+    const text = d1.messages[0].content[0].text
+    assert.match(text, /Recent verifiable tool results \(for status=done evidence\):/)
+    assert.ok(text.includes(`#${pwshSeq} [pwsh]`), '包含常规成功工具编号')
+    assert.ok(text.includes(`#${ptcSeq} [apply_patch]`), '包含 PTC 成功工具编号')
+    assert.ok(!text.includes(`#${selfSeq}`), '排除自指工具 ledger_read')
+    assert.ok(!text.includes(`#${failSeq}`), '排除失败工具')
+    assert.doesNotMatch(text, /170000|200000|160000|80%|85%/, '绝不泄露任何预算或百分比数字')
+  })
 })

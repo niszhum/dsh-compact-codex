@@ -15,11 +15,13 @@ import { ledgerPath } from '../lib/tools.js'
 import { BACKEND_FROM, discoverPresetFiles, generatePatch, injectConfig, splitAsarPath } from '../sync-presets.mjs'
 import {
   decideKeepalive,
+  estimateAnchorLocalTokens,
   evaluateKeepaliveResult,
   fingerprintRequest,
   initialCacheState,
   noteActivity,
   noteUsage,
+  resolveColdMinTokens,
   resetWindowCacheBaseline
 } from '../lib/cache.js'
 import {
@@ -1176,4 +1178,239 @@ test('29. 换窗提醒动态附带本窗口最近可引用成功工具 #seq（�
     assert.ok(!text.includes(`#${failSeq}`), '排除失败工具')
     assert.doesNotMatch(text, /170000|200000|160000|80%|85%/, '绝不泄露任何预算或百分比数字')
   })
+})
+
+test('30. observe() 校准分母还原与防污染：拦截 prune 负 delta 飙 4x、单条 usage 去重、切模型清空、estimated 补读真实 usage', async () => {
+  await withLedgerHome(async () => {
+    // 30a. 纯函数 estimateAnchorLocalTokens：还原 anchor 纯本地估算并拦截负 delta 与缺 surfaceTokens
+    const estOk = estimateAnchorLocalTokens(
+      { totalTokens: 260_000, surfaceTokens: 130_000, surfaceDeltaTokens: 10_000, baseline: { kind: 'usage', tokens: 250_000 } },
+      { tools: [{ name: 'read', description: 'read file' }] }
+    )
+    assert.equal(estOk.ok, true)
+    assert.ok(estOk.localTokens > 120_000 && estOk.localTokens < 121_000, '分母应为 surfaceTokens - surfaceDeltaTokens + toolsEst')
+    const estNeg = estimateAnchorLocalTokens(
+      { totalTokens: 60_000, surfaceTokens: 60_000, surfaceDeltaTokens: -190_000, baseline: { kind: 'usage', tokens: 250_000 } },
+      {}
+    )
+    assert.equal(estNeg.ok, false)
+    assert.equal(estNeg.reason, 'negative_delta')
+    const estMissing = estimateAnchorLocalTokens({ totalTokens: 200_000, baseline: { kind: 'usage', tokens: 200_000 } }, {})
+    assert.equal(estMissing.ok, false)
+    assert.equal(estMissing.reason, 'missing_surface_tokens')
+
+    // 30b. 端到端 registerCacheKeeper observe()：正常校准 -> prune 负 delta 不污染 -> 重复步不滚偏 -> 切模型清空 -> estimated 补读向下校准
+    const session = scriptedSession('cal-guard')
+    let currentModel = 'deepseek-v4.1-flash'
+    session.requestHeader = () => ({ config: { provider: 'q1', model: currentModel }, tools: [] })
+    session.deriveMessages = () => [{ role: 'system', content: 'sys' }]
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '任务开始' }] })
+    const a1 = session.push('assistant/message', {
+      usage: { inputTokens: 10_000, cacheReadTokens: 140_000, outputTokens: 500 },
+      message: { content: [{ type: 'text', text: 'step1' }] }
+    })
+
+    let measurement = {
+      baseline: { kind: 'usage', tokens: 150_500, usage: a1.data.usage },
+      surfaceTokens: 105_000,
+      surfaceDeltaTokens: 5_000,
+      totalTokens: 155_500
+    }
+    const preHandlers = []
+    const sessionHandlers = []
+    const disposers = []
+    const ctx = {
+      on(ev, fn, opts) {
+        if (ev === 'agent/pre-step') { if (opts?.prepend) preHandlers.unshift(fn); else preHandlers.push(fn) }
+        if (ev === 'session/event') sessionHandlers.push(fn)
+      },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+      tokenMeter: { measure: () => measurement },
+      llm: {}
+    }
+    __test.registerCacheKeeper(ctx, { compactRegion: async () => {} }, { coldSwitch: false, keepalive: false, checkEveryMs: 3_600_000 })
+    const runPre = () => {
+      const step = (i) => i >= preHandlers.length ? Promise.resolve({ kind: 'enter', messages: [] }) : preHandlers[i]({ agent: { session }, signal: { aborted: false } }, () => step(i + 1))
+      return step(0)
+    }
+    try {
+      for (const h of sessionHandlers) h(session, a1)
+      await runPre()
+      const st = __test.cacheStates.get(session)
+      assert.ok(Math.abs(st.calibration.smoothedRatio - 1.5) < 1e-6, '应按纯本地估算 100k 算出 150k/100k = 1.5x')
+      assert.equal(st.lastCalibratedSeq, a1.seq)
+
+      // 同一条 assistant/message 再次 observe（即便 delta 变化）不重复滚 EWMA
+      measurement = { ...measurement, surfaceTokens: 120_000, surfaceDeltaTokens: 0 }
+      await runPre()
+      assert.ok(Math.abs(st.calibration.smoothedRatio - 1.5) < 1e-6, '同一条 usage 不得重复采样')
+
+      // 新响应之后立刻发生 tool-result-pruner 负 delta：totalTokens 骤降到 60k，绝不得把校准比顶到 4.0x！
+      const a2 = session.push('assistant/message', {
+        usage: { inputTokens: 50_000, cacheReadTokens: 200_000, outputTokens: 500 },
+        message: { content: [{ type: 'text', text: 'step2' }] }
+      })
+      for (const h of sessionHandlers) h(session, a2)
+      measurement = {
+        baseline: { kind: 'usage', tokens: 250_500, usage: a2.data.usage },
+        surfaceTokens: 60_000,
+        surfaceDeltaTokens: -190_000,
+        totalTokens: 60_000
+      }
+      await runPre()
+      assert.ok(Math.abs(st.calibration.smoothedRatio - 1.5) < 1e-6, 'prune 负 delta 时必须跳过校准，绝不拉爆到 4.0x')
+      const spec1M = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0 }, { provider: 'q1', model: currentModel }, 1_000_000, 0, st)
+      const usedAt200k = __test.measureEffectiveTokens({ totalTokens: 200_000, baseline: { kind: 'estimated', tokens: 200_000 } }, st, true)
+      assert.ok(usedAt200k < spec1M.thresholdTokens, `1M 窗口在 200k 下不应误触 800k（当前 ${usedAt200k}）`)
+
+      // 切换模型：旧模型 1.5x 校准比立刻清空；且在 baseline.kind==='estimated'（真实 usage < 本地估算）下也能补读本窗口 usage 学到向下比值
+      currentModel = 'gemini-4-neon'
+      const a3 = session.push('assistant/message', {
+        usage: { inputTokens: 4_000, cacheReadTokens: 146_000, outputTokens: 800 },
+        message: { content: [{ type: 'text', text: 'step3' }] }
+      })
+      for (const h of sessionHandlers) h(session, a3)
+      measurement = {
+        baseline: { kind: 'estimated', tokens: 300_000 },
+        surfaceTokens: 300_000,
+        surfaceDeltaTokens: 0,
+        totalTokens: 300_000
+      }
+      await runPre()
+      assert.equal(st.calibrationModelKey, 'q1/gemini-4-neon')
+      assert.ok(Math.abs(st.calibration.smoothedRatio - 0.5) < 1e-6, '切模型应清空旧 1.5x 并从 estimated 补读真实 usage 学到 150k/300k = 0.5x')
+      assert.equal(st.cachedPrefixTokens, 146_000, 'estimated 回退下缓存前缀规模也应正常更新')
+    } finally {
+      for (const d of disposers) d()
+    }
+  })
+})
+
+test('31. coldSwitch 大窗口比例下限（coldMinRatio）保护、跨字段校验与宿主诊断日志', async () => {
+  await withLedgerHome(async () => {
+    // 31a. 纯函数 resolveColdMinTokens
+    assert.equal(resolveColdMinTokens(100_000, 0.3, 200_000), 100_000, '200k 小窗口仍按绝对下限 100k')
+    assert.equal(resolveColdMinTokens(100_000, 0.3, 1_000_000), 300_000, '1M 大窗口按 30% 抬升到 300k')
+    assert.equal(resolveColdMinTokens(100_000, 0, 1_000_000), 100_000, 'coldMinRatio=0 关闭比例保护，退回 100k')
+    assert.equal(resolveColdMinTokens(100_000, 0.3, undefined), 100_000, '未知窗口退回 100k')
+
+    // 31b. 跨字段校验：coldMinRatio > thresholdRatio 后端、构造、前端三处一致拒绝
+    const crossErr = validateCrossFieldConfig({ thresholdRatio: 0.5, coldMinRatio: 0.6 })
+    assert.ok(crossErr.some((m) => m.includes('coldMinRatio')), 'validateCrossFieldConfig 拦截 coldMinRatio > thresholdRatio')
+    assert.throws(() => new CodexCompactionEngine({}, { thresholdRatio: 0.5, coldMinRatio: 0.6 }), /coldMinRatio/)
+    const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+    let def
+    new Function('window', clientSrc)({ __ModuleLoader__: { load(v) { def = v } } })
+    const fakeReact = { createElement() { return null }, useState() { return [false, () => {}] }, useEffect() {}, Fragment: Symbol('Fragment') }
+    const clientTest = def.factory((n) => { if (n === 'react') return fakeReact; throw new Error(n) }).__test
+    const clientErr = clientTest.validateClientEdits({ ...clientTest.CFG_DEFAULTS, thresholdRatio: 0.5, coldMinRatio: 0.6 }, ['coldMinRatio'])
+    assert.ok(clientErr.some((m) => m.includes('冷缓存窗口比例下限')), '前端校验同样拦截 coldMinRatio > thresholdRatio')
+
+    // 31c. 端到端 1M 窗口冷缓存换窗：200k 被 30% 大窗口保护拦下，310k 放行并输出结构化诊断日志
+    const session = scriptedSession('cold-1m')
+    session.requestHeader = () => ({ config: { provider: 'ds', model: 'v4-1m' }, tools: [] })
+    session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+    session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '分析项目' }] })
+    const a1 = session.push('assistant/message', { message: { content: [{ type: 'text', text: 'ok' }] } })
+    let curTokens = 200_000
+    let coldRatio = 0.3
+    const compacts = []
+    const markedReasons = []
+    const preHandlers = []
+    const sessionHandlers = []
+    const disposers = []
+    const ctx = {
+      on(ev, fn, opts) {
+        if (ev === 'agent/pre-step') { if (opts?.prepend) preHandlers.unshift(fn); else preHandlers.push(fn) }
+        if (ev === 'session/event') sessionHandlers.push(fn)
+      },
+      effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+      tokenMeter: { measure: () => ({ totalTokens: curTokens, baseline: { kind: 'estimated', tokens: curTokens } }) },
+      llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 128_000 }) }
+    }
+    __test.registerCacheKeeper(
+      ctx,
+      { compactRegion: async (...args) => { compacts.push(args) } },
+      { coldSwitch: true, cacheTtlMs: 3_600_000, coldMinTokens: 100_000, coldMinRatio: { get: () => coldRatio }, budgetContext: true, keepalive: false, checkEveryMs: 3_600_000 },
+      { markResetReason: (_s, r) => markedReasons.push(r) }
+    )
+    const runPre = () => {
+      const step = (i) => i >= preHandlers.length ? Promise.resolve({ kind: 'enter', messages: [] }) : preHandlers[i]({ agent: { session }, signal: { aborted: false } }, () => step(i + 1))
+      return step(0)
+    }
+    const realNow = Date.now
+    const realErr = console.error
+    const logs = []
+    let now = 1_700_000_000_000
+    Date.now = () => now
+    console.error = (...args) => logs.push(args.join(' '))
+    try {
+      await runPre()
+      for (const h of sessionHandlers) h(session, a1)
+      now += 2 * 3_600_000
+      await runPre()
+      assert.equal(compacts.length, 0, '1M 窗口在 200k 时应被 30% (300k) 大窗口比例下限拦住')
+      assert.ok(logs.some((l) => l.includes('冷缓存换窗已跳过') && l.includes('300000')), '开启 budgetContext 时应记录大窗口跳过诊断日志')
+
+      curTokens = 310_000
+      await runPre()
+      assert.equal(compacts.length, 1, '达到 310k >= 300k 后应执行冷缓存换窗')
+      assert.deepEqual(markedReasons, ['cold-switch'], '冷缓存换窗应标记 resetReason=cold-switch')
+      assert.ok(logs.some((l) => l.includes('冷缓存自动换窗完成') && l.includes('300000') && l.includes('1000000')), '换窗后应输出含窗口与比例的宿主诊断日志')
+
+      // 将 coldMinRatio 动态切为 0 后，200k 再次按绝对下限 100k 触发
+      coldRatio = 0
+      curTokens = 200_000
+      for (const h of sessionHandlers) h(session, a1)
+      now += 2 * 3_600_000
+      await runPre()
+      assert.equal(compacts.length, 2, 'coldMinRatio 设为 0 时回落纯绝对下限 100k')
+    } finally {
+      Date.now = realNow
+      console.error = realErr
+      for (const d of disposers) d()
+    }
+  })
+})
+
+test('32. 换窗触发原因全链路可观测性：交接正文/结构化字段/PRISM 交接卡徽章，且零预算数字泄露', () => {
+  // 32a. 所有原因文案严禁包含任何 token 预算或百分比数字
+  for (const [key, label] of Object.entries(__test.RESET_REASON_LABELS)) {
+    assert.doesNotMatch(label, /\d+\s*(k|%|tokens?)/i, `原因 ${key} 不得包含任何 token 或百分比数字`)
+  }
+
+  // 32b. buildHandoff 注入触发方式行，且不破坏窗口号行、任务起点与客户端 parseHandoff 解析
+  const session = scriptedSession('reason-handoff')
+  session.push('system/message', { content: [{ type: 'text', text: 'sys' }] })
+  session.push('user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '排查 200k 压缩原因' }] })
+  session.push('assistant/message', { message: { content: [{ type: 'text', text: '正在核对源码。' }] } })
+  const built = __test.buildHandoff(session, { maxTokens: 20_000, actions: 12, files: 12 }, { resetReason: 'cold-switch' })
+  assert.equal(built.structured.resetReason, 'cold-switch')
+  assert.match(built.text, /^触发方式：冷缓存自动换窗/m)
+  assert.doesNotMatch(built.text, /300000|1000000|30%|80%/, '交接正文绝不泄露预算数字')
+
+  // 32c. 客户端 parseHandoff 独立抽出 reason 不污染 intro/sections，handoffReasonBadge 全部中文在前英文在后
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  let def
+  new Function('window', clientSrc)({ __ModuleLoader__: { load(v) { def = v } } })
+  const fakeReact = {
+    createElement(type, props, ...children) { return { type, props: props || {}, children } },
+    useState(init) { return [typeof init === 'function' ? init() : init, () => {}] },
+    useEffect() {},
+    useRef(init) { return { current: init } },
+    Fragment: Symbol('Fragment')
+  }
+  const clientTest = def.factory((n) => { if (n === 'react') return fakeReact; throw new Error(n) }).__test
+  const parsed = clientTest.parseHandoff(built.text)
+  assert.match(parsed.reason, /^冷缓存自动换窗/)
+  assert.ok(!parsed.intro.some((l) => l.includes('触发方式：')), 'reason 单独抽出不混入 intro')
+  assert.equal(clientTest.handoffReasonBadge(parsed.reason), '冷缓存换窗 · COLD SWITCH')
+  assert.equal(clientTest.handoffReasonBadge(__test.RESET_REASON_LABELS['new-context']), '主动换窗 · NEW CONTEXT')
+  assert.equal(clientTest.handoffReasonBadge(__test.RESET_REASON_LABELS.overflow), '溢出兜底 · OVERFLOW')
+  assert.equal(clientTest.handoffReasonBadge(__test.RESET_REASON_LABELS['model-switch']), '切模换窗 · MODEL SWITCH')
+  assert.equal(clientTest.handoffReasonBadge(__test.RESET_REASON_LABELS['post-turn']), '回合尾整理 · POST-TURN')
+  assert.equal(clientTest.handoffReasonBadge(__test.RESET_REASON_LABELS.manual), '手动换窗 · MANUAL')
+  const rendered = clientTest.HandoffView({ node: { data: { text: built.text, summary: '', seq: 42 } } })
+  assert.ok(JSON.stringify(rendered).includes('冷缓存换窗 · COLD SWITCH'), 'PRISM 交接卡收起顶栏直接展示冷缓存换窗徽章')
 })

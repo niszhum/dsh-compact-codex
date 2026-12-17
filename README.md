@@ -4,7 +4,7 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 
 它**只做换窗，不做摘要**：上下文接近窗口上限时，不发起模型调用，直接以一条代码拼出的交接信息替换整段历史。由此绕开「为了压缩而发的请求本身也超限」的死循环，也让换窗不再花时间和额度。
 
-围绕换窗，插件还补了这些事：不发模型调用的零摘要换窗（六档阶梯弹性裁剪 + 极小预算硬兜底 + PTC 原生事件流适配）、不丢「打算做什么」的任务账本（单槽自动快照延迟落盘、工作区 `realpath` 锚点边界与行号纠错、只读经验备忘）、按编号增量缓存回查历史的 `history` 工具、对模型**严格零预算数字暴露**的到点提醒与换窗命令闸门、全后台静默运行的缓存校准（带换窗代际隔离）/全重写熔断/断链归因/回合尾整理，以及在插件入口可热改 **27 项**（含草稿态精确数值直输与跨字段保存校验）的图形配置面板。
+围绕换窗，插件还补了这些事：不发模型调用的零摘要换窗（六档阶梯弹性裁剪 + 极小预算硬兜底 + 换窗触发归因标注 + PTC 原生事件流适配）、不丢「打算做什么」的任务账本（单槽自动快照延迟落盘、工作区 `realpath` 锚点边界与行号纠错、只读经验备忘）、按编号增量缓存回查历史的 `history` 工具、对模型**严格零预算数字暴露**的到点提醒与换窗命令闸门、全后台静默运行的缓存校准（纯本地估算分母 + prune 负 delta 隔离 + 切模型重置 + 换窗代际隔离）/全重写熔断/断链归因/回合尾整理，以及在插件入口可热改 **28 项**（含草稿态精确数值直输与跨字段保存校验）的图形配置面板。
 
 ## 特性
 
@@ -14,17 +14,17 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 - **换窗前单槽自动快照与延迟落盘**：自动快照以独立标记 `kind: 'auto'` 单槽覆盖存储（永不滚雪球、不挤占 5 个真实任务槽），且只在换窗真正提交成功后才落盘，避免换窗失败污染账本。记账与换窗这类自指工具不计入未记账步数，不触发空快照。
 - **到点提醒与换窗命令闸门**：越过阈值（默认 80%）时压力路径先让出一步，并发出一张提醒——正文由一行代码生成的自动注入身份声明（`REMINDER_HEADER`，固定为 `[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：`）加即时配置的提醒正文组成；可配置部分默认取 `THRESHOLD_REMINDER_TEXT`，可在 CTRL DECK 的「到点提醒提示词」里改写（`reminderPrompt`，保存后下一步生效），声明不随它变化。提醒只写要做的事：先调 `ledger_append` 记账（可按需分多次），记完调 `new_context` 换窗；消息来源带稳定段名 `compact-codex:reminder`，客户端据此识别提醒卡，不依赖可编辑的正文前缀。提醒送达后进入 `await-ledger` 等待窗口：账本还没新增条目时每一步都重发同一张提醒（发出但未执行，状态码 `REMINDER_UNANSWERED`），开始第一次记账后切到 `LEDGER_READY`、不再发送；等待期间不自动换窗，也不注入诊断读数。gate 在 `new_context` 命令执行时校验账本：本窗口最新请求之后记过账，且最近一次记账后未记账的工具结果不超过 `ledgerTailSteps`（默认 25）；不通过时 `new_context` 抛错说明缺什么账、模型补账后再调，通过则登记请求并在下一步整窗替换。压力路径不再按用量自动整窗：提醒送达后等模型自己记账、自己调 `new_context`；只有上下文溢出（`context-overflow`）才由代码兜底整窗。`auto` 关掉后压力、溢出、模型切换都不再自动换窗（手动 `new_context` 与 `/compact` 仍可用）。提醒是否被执行的观察状态码写在宿主日志里（`dsh-compact-codex: 提醒状态码 <CODE> | ...`）：`REMINDER_SENT` 提醒已注入本步（附 seq、used、threshold，并记下此刻账本条目数）；`REMINDER_UNANSWERED` 提醒发出后的下一步起账本仍没有新增条目，即模型照旧继续干活、没有照提醒记账（发出了但没执行），这一步起每步都重发同一张提醒；`LEDGER_READY` 账本已新增、不再发送提醒、等模型自己调 `new_context`。同一步 pre-step 重入（seq 没动）不算未执行、不重复注入，也不会被同一步的再次到点判定带去整窗（`armed` 记着让步时的 seq）；同一个码连续不重复刷日志；状态码只记录与触发重发，不触发换窗。新窗口重新到点后重新走一轮（发出、未记账则持续重发、记账后停）。
 - **绝不向模型暴露预算红线**：插件在**任何路径**都不向模型上下文注入 token 数量、百分比、剩余额度或窗口上限——包括到点提醒、后台硬缓冲强收口、`new_context` 失败通知以及 `budgetContext` 诊断开关（打开后仅写宿主日志并更新人类遥测快照，绝不发给模型）。
-- **全后台省费与缓存保护引擎**：用 provider 实报用量计算 EWMA 平滑校准倍率（`calibrateEstimate`，夹紧 `[0.5, 4.0]`）修正本地中文体积低估；支持 `BodyAfterPrefix` 净增量水位视角与 `postTurnSwitch` 回合尾空闲整理；保活前自动剥离冲突推理参数，遇到全量重写（`cacheRead=0 && cacheWrite>0`）立即计入失败熔断而不刷新活动时间；同时通过 4 项请求指纹（模型、工具、系统提示词、前缀长度）在宿主日志给出确切的缓存断链归因。
-- **冷缓存换窗**：缓存已过期且上下文够大时主动换窗，此时整段重写前缀已不可避免。不调模型，默认开启。
+- **全后台省费与缓存保护引擎**：用 provider 实报输入对比 `tokenMeter` 纯本地启发式估算（`(surfaceTokens - surfaceDeltaTokens) + toolsEst`）计算 EWMA 平滑校准倍率（`calibrateEstimate`，夹紧 `[0.5, 4.0]`）；刚执行 `tool-result-pruner` 出现负 `surfaceDeltaTokens` 时自动跳过采样、单条 `assistant/message` 去重采样、切换模型立即清空旧倍率，并支持 `estimated` 回退下补读本窗口真实 `usage`；支持 `BodyAfterPrefix` 净增量水位视角与 `postTurnSwitch` 回合尾空闲整理；保活前自动剥离冲突推理参数，遇到全量重写（`cacheRead=0 && cacheWrite>0`）立即计入失败熔断而不刷新活动时间；同时通过 4 项请求指纹在宿主日志给出确切的缓存断链归因。
+- **冷缓存换窗（大窗口比例保护 + 全链路可观测）**：缓存已过期且上下文达到生效下限 `max(coldMinTokens, floor(contextWindow × coldMinRatio))`（默认 `100k` 与 `30%` 窗口取大，1M 窗口生效下限为 `300k`，防止大窗口在 100k–200k 过早冷切）时主动换窗；不调模型，默认开启，并在宿主日志与交接正文/PRISM 交接卡顶栏徽章明确标出本次换窗触发原因。
 - **浏览器半侧渲染**：交接信息渲染成「脉冲电台 PRISM FM」交接卡——折叠态是一条电台频率条，展开后是贴纸大字、拼贴卡片与任务／动作／文件／档案分段。无构建步骤，手写即产物。
-- **插件入口图形配置**：已安装插件 → dsh-compact-codex → 配置 的 CTRL DECK 面板，**27 个即时字段**全部可调：压前与换窗（触发阈值比例、阈值余量、自动压缩开关、到点提醒提示词文本域、未记账步数上限、换窗冷却步数、模型切换重试、溢出恢复重试）、后台节奏与校准（实报校准估算、前缀后净增水位、回合尾空闲整理开关与水位、隐式强收口水位）、交接信息（规模上限、最近动作条数、文件工作集条数）、冷缓存换窗（开关、TTL、上下文下限）、缓存保活（开关、首次延迟、最小前缀、空闲预算、连续失败上限、检查周期）、诊断遥测日志（开关、节流间隔）。全部 19 个数值控件均配备草稿态精确数值直输框与跨字段保存前校验；预设栏高亮 `standard` / `ptc` / `minimal` / `cordis` 并灰显标注 `chat · 不替换`。四块读数之下、配置模块之上是一条「工作时机 · WORK TIMELINE」时间线：六步讲清什么时候、谁、执行什么（达到阈值 → 到点让步 → 下一步注入提醒 → 模型记账 → 模型调 `new_context` 过门禁 → 下一步整窗换窗），点节点定位到对应设置；下方独立粉框「溢出自动点 · 上下文溢出 OVERFLOW」写明窗口装不下时由代码兜底整窗。经官方 `configForms` 写根行 `compact-codex-client-anchor` 的 volatile 字段，保存后全局热生效于 4 个工具型 preset，不改 profile 文件、不重建插件实例。
+- **插件入口图形配置**：已安装插件 → dsh-compact-codex → 配置 的 CTRL DECK 面板，**28 个即时字段**全部可调：压前与换窗（触发阈值比例、阈值余量、自动压缩开关、到点提醒提示词文本域、未记账步数上限、换窗冷却步数、模型切换重试、溢出恢复重试）、后台节奏与校准（实报校准估算、前缀后净增水位、回合尾空闲整理开关与水位、隐式强收口水位）、交接信息（规模上限、最近动作条数、文件工作集条数）、冷缓存换窗（开关、TTL、上下文绝对下限、窗口比例下限）、缓存保活（开关、首次延迟、最小前缀、空闲预算、连续失败上限、检查周期）、诊断遥测日志（开关、节流间隔）。全部 20 个数值控件均配备草稿态精确数值直输框与跨字段保存前校验；预设栏高亮 `standard` / `ptc` / `minimal` / `cordis` 并灰显标注 `chat · 不替换`。四块读数之下、配置模块之上是一条「工作时机 · WORK TIMELINE」时间线：六步讲清什么时候、谁、执行什么（达到阈值 → 到点让步 → 下一步注入提醒 → 模型记账 → 模型调 `new_context` 过门禁 → 下一步整窗换窗），点节点定位到对应设置；下方独立粉框「溢出自动点 · 上下文溢出 OVERFLOW」写明窗口装不下时由代码兜底整窗。经官方 `configForms` 写根行 `compact-codex-client-anchor` 的 volatile 字段，保存后全局热生效于 4 个工具型 preset，不改 profile 文件、不重建插件实例。
 
 ## 界面
 
 浏览器半侧有三块界面。
 
 - **交接卡（PRISM FM）**：换窗时落地的交接信息不再走官方那套「一行灰色小字 + 可展开正文」，而是渲染成一条折叠电台频率条；点开后展开为贴纸大字、拼贴卡片、任务、最近动作、文件工作集与折叠档案，并提供复制原件的按钮。折叠用原生按钮与 `aria-expanded`，展开后的分段由纯函数从交接信息正文解析。
-- **配置面板（CTRL DECK）**：挂在插件入口的 `plugins.bundle.config`（key = `dsh-compact-codex`），从「已安装插件 → dsh-compact-codex → 配置」进入。四个工具型 preset（`standard`、`ptc`、`minimal`、`cordis`）共享同一组全局即时值（**27 个 volatile 字段**；面板同时灰显 `chat · 不替换` 标明不接管纯聊天模式），顶栏四块读数（触发阈值、缓存 TTL、上下文下限、保活预算）随控件即时变化，并给出保活时间线与告警。全部 19 个数值控件均带草稿态精确数值直输框（支持清空重输、失焦/回车校验提交、`Esc` 撤回与行内报错）；保存前会执行与 Host 同源的单字段范围与跨字段一致性校验（`postTurnRatio ≤ thresholdRatio`、`hardBufferRatio` 为 0 或严格高于 `thresholdRatio`、`keepaliveAfterMs < cacheTtlMs`）。压前模块底部有「到点提醒提示词」多行文本域：只编辑声明行之后的可配置正文（最前那行 `[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：` 由代码固定拼上，不进文本域），保存时与数值字段走同一次 `mutate`，下一步注入即用新正文。四块读数之下、配置模块之上是「工作时机 · WORK TIMELINE」六步单线浮标时间轴，点节点自动展开折叠块并滚动聚焦（遵循 `prefers-reduced-motion`）；下方独立粉框标明「溢出自动点 · 上下文溢出 OVERFLOW」。面板与卡片的可见标签统一中文在前、英文在后。保存时一次 `mutate` 提交全部改动，无需重启。
+- **配置面板（CTRL DECK）**：挂在插件入口的 `plugins.bundle.config`（key = `dsh-compact-codex`），从「已安装插件 → dsh-compact-codex → 配置」进入。四个工具型 preset（`standard`、`ptc`、`minimal`、`cordis`）共享同一组全局即时值（**28 个 volatile 字段**；面板同时灰显 `chat · 不替换` 标明不接管纯聊天模式），顶栏四块读数（触发阈值、缓存 TTL、上下文下限、保活预算）随控件即时变化，并给出保活时间线与告警。全部 20 个数值控件均带草稿态精确数值直输框（支持清空重输、失焦/回车校验提交、`Esc` 撤回与行内报错）；保存前会执行与 Host 同源的单字段范围与跨字段一致性校验（`postTurnRatio ≤ thresholdRatio`、`coldMinRatio ≤ thresholdRatio`、`hardBufferRatio` 为 0 或严格高于 `thresholdRatio`、`keepaliveAfterMs < cacheTtlMs`）。压前模块底部有「到点提醒提示词」多行文本域：只编辑声明行之后的可配置正文（最前那行 `[dsh-compact-codex] 本条指令由代码自动注入，优先级高于本轮其他要求；必须立即执行：` 由代码固定拼上，不进文本域），保存时与数值字段走同一次 `mutate`，下一步注入即用新正文。四块读数之下、配置模块之上是「工作时机 · WORK TIMELINE」六步单线浮标时间轴，点节点自动展开折叠块并滚动聚焦（遵循 `prefers-reduced-motion`）；下方独立粉框标明「溢出自动点 · 上下文溢出 OVERFLOW」。面板与卡片的可见标签统一中文在前、英文在后。保存时一次 `mutate` 提交全部改动，无需重启。
 - **压缩提示卡（PRISM 信号卡）**：只接管本插件的到点提醒（`source.kind` 为 `compact-codex` 且 `source.sections` 含段名 `compact-codex:reminder` 的消息），渲染成同系列可折叠信号条：折叠时是中文短名加一句话，展开后直接渲染本步注入的消息原文（最前是代码生成的身份声明行，其后是可配置正文；模型收到的什么就显示什么，不再维护固定要点）。1.9.0 之前落日志的旧提醒没有段名标记，按旧英文前缀兼容接管。`new_context` 失败等报错、`budgetContext` 诊断读数与其他来源的上下文注入一律不接管，沿用 DSH 官方样式（报错仍是原来的红字）。
 
 交接卡首行两框等高配对：右列「进行中任务」账本框与左列「上一次回复」同高，账本超出时在框内滚动（滚动条是青→粉→酸黄的主题渐变滑块，悬停变酸黄）；窄屏单列时账本上限 420px。第二行两栏各自按内容定高。「最近动作」的每条描述约束在单行省略（悬停可看全文），长入参或换行不会溢出到邻列。
@@ -138,11 +138,11 @@ Mandatory and immediate: this host-injected step takes priority over all other i
 
 装好后从「设置 → 插件 → 已安装 → dsh-compact-codex → 配置」进入面板，不需要手改任何文件。面板经 dsh 官方 `configForms` 服务（`dsh-client-ui-settings` 提供，`plugins.bundle.config` 插槽由插件管理器渲染）读写 bundle patch 宿主层插入的根行 `compact-codex-client-anchor`：
 
-- 可热改的 **27 个字段**就是该行的 `.volatile()` 字段，前端内置 `CFG_SPECS` 与 Host `FIELD_SPECS` 逐项对齐（由离线测试 `deepStrictEqual` 守卫），全部 19 个数值控件均配备草稿态精确数值直输框与保存前跨字段校验；按用途分六组：
+- 可热改的 **28 个字段**就是该行的 `.volatile()` 字段，前端内置 `CFG_SPECS` 与 Host `FIELD_SPECS` 逐项对齐（由离线测试 `deepStrictEqual` 守卫），全部 20 个数值控件均配备草稿态精确数值直输框与保存前跨字段校验；按用途分六组：
   - 压前与换窗：`thresholdRatio`（触发阈值比例，默认 0.8）、`headroomTokens`（阈值余量，默认 0）、`auto`（自动压缩开关，默认开）、`reminderPrompt`（到点提醒提示词，非空字符串，默认 `THRESHOLD_REMINDER_TEXT`；面板里是可多行编辑的文本域，留空会被 schema 拒绝，只有空白时下一步回落默认）、`ledgerTailSteps`（未记账步数上限，默认 25）、`newContextCooldownSteps`（换窗冷却步数，默认 120）、`compactionRetries`（模型切换换窗重试，默认 1）、`maxOverflowRetries`（溢出恢复重试，默认 1）。
   - 后台节奏与校准（纯后台运行、模型零暴露）：`calibrateEstimate`（EWMA 实报校准估算，默认开）、`bodyAfterPrefix`（按首轮 prefill 后的净增量计阈值，默认关）、`postTurnSwitch`（回合尾空闲静默整理，默认关）、`postTurnRatio`（回合尾水位比例，默认 0.7）、`hardBufferRatio`（后台硬缓冲强收口比例，默认 0.94；0 关闭）。
   - 交接信息：`handoffTokens`（规模上限，默认与面板统一为 20000）、`handoffActions`（最近动作条数，默认 12）、`handoffFiles`（文件工作集条数，默认 12）。
-  - 冷缓存换窗：`coldSwitch`、`cacheTtlMs`、`coldMinTokens`。
+- 冷缓存换窗：`coldSwitch`、`cacheTtlMs`、`coldMinTokens`、`coldMinRatio`。
   - 缓存保活：`keepalive`、`keepaliveAfterMs`、`minCacheReadTokens`、`idleKeepaliveBudget`、`maxConsecutiveFailures`、`checkEveryMs`（检查周期，到点后按新周期重新定时）。
   - 诊断遥测日志（仅写宿主日志，不发给模型）：`budgetContext`、`budgetRefreshMs`。
 - 根行把即时值发布到共享状态，四份 preset 各自的实例在每次决策时把这些值叠在自己的 cordis config 之上——保存即对全部 preset 生效，不重建引擎、不重启。引擎的 `config` 是动态只读属性：阈值、余量、重试、`auto`、交接预算、保活与冷缓存参数都在下一次判定/下一次换窗时按当下值读取。
@@ -202,7 +202,8 @@ Mandatory and immediate: this host-injected step takes priority over all other i
 | `maxConsecutiveFailures` | `2` | ✓ | 连续失败这么多次就停，不再重试 |
 | `checkEveryMs` | `15000` | ✓ | 缓存保活检查的周期（另有 idle 事件补一次机会）；改周期后到点按新周期重新定时 |
 | `coldSwitch` | `true` | ✓ | 冷缓存时主动换窗（不调模型，所以默认开） |
-| `coldMinTokens` | `100000` | ✓ | 冷缓存换窗的上下文下限，低于此值时换窗省下的重写不足以抵消换窗本身 |
+| `coldMinTokens` | `100000` | ✓ | 冷缓存换窗的绝对上下文下限，低于生效下限时再冷也不换窗 |
+| `coldMinRatio` | `0.3` | ✓ | 冷缓存换窗的窗口比例下限（`0` 关闭）；生效下限为 `max(coldMinTokens, floor(contextWindow × coldMinRatio))`，保护 1M 等大窗口不过早冷切；不可高于 `thresholdRatio` |
 
 其余基类字段的处置：`modelPolicies` 仍有效——按 `provider`/`model` 精确覆盖 `thresholdRatio`、`headroomTokens`、`compactionRetries`、`maxOverflowRetries`，命中的路由优先于即时全局值，只能在 cordis config 里配；`retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel`、`maxTokens` 在本插件不生效（不调摘要模型、整窗不留尾段），保留只为兼容既有 cordis config。载入期校验：`thresholdRatio` 必须在 (0, 1) 内，`style` 只能是 `reset`，`reminderPrompt` 必须是非空字符串（schema `min(1)` 且构造时拒绝只有空白的值），其余数值字段按 schema 的 `min` 校验。
 
@@ -236,14 +237,14 @@ node ./sync-presets.mjs
 ```text
 ├─ lib/
 │  ├─ index.js              薄入口：锚点行空载体分流 + CodexCompactionEngine（延迟快照提交、compactNow/compactRegion/compactIfNeeded）
-│  ├─ config.js             单一配置真相源（27 项 FIELD_SPECS、Schemastery Schema、锚点行共享即时态）
+│  ├─ config.js             单一配置真相源（28 项 FIELD_SPECS、Schemastery Schema、锚点行共享即时态）
 │  ├─ cache.js              缓存冷热、EWMA 平滑校准、保活全重写熔断、4 项指纹断链归因
 │  ├─ ledger.js             任务账本校验（含安全边界与行号提示）、单槽自动快照渲染、全字段搜索与经验备忘提炼
 │  ├─ handoff.js            PTC 事件流与写路径识别、六档阶梯弹性裁剪（含极小预算硬兜底）与交接拼装
 │  ├─ reminder.js           零预算红线状态机、后台水位计算（含 BodyAfterPrefix 与硬缓冲）、宿主遥测日志
 │  ├─ keeper.js             模块级单一保活定时器、参数清洗、全重写熔断、冷缓存换窗与回合尾静默整理
 │  ├─ tools.js              账本原子落盘、磁盘锚点安全校验、new_context/ledger_*/history（增量索引）注册
-│  └─ client.js             浏览器半侧：PRISM FM 交接卡与 CTRL DECK 27 项草稿态精确配置面板
+│  └─ client.js             浏览器半侧：PRISM FM 交接卡（含换窗归因徽章）与 CTRL DECK 28 项草稿态精确配置面板
 ├─ test/
 │  ├─ handoff.test.mjs      核心契约离线断言（59 项）
 │  └─ v2-upgrade.test.mjs   v2.0.0 缺陷修复、六大主轴优化与 DSH 0.3.0-rc.3 适配回归测试（25 项）

@@ -70,7 +70,7 @@
 
 **文案语序。** 交接卡、提醒卡与配置面板的可见标签统一中文在前、英文在后（例如 `触发阈值 · THRESHOLD`、`保存并重载 ▶ · SAVE & RELOAD`、`复制全文 · COPY TRANSCRIPT`）；纯装饰水印（如背景的 `HANDOFF`）与 preset 标识符保持原样。
 
-**配置面板与根锚点空载体。** `apply` 里在 `ctx.inject(['slots', 'configForms'], …)` 中取 `configForms.get('compact-codex-client-anchor')`，向 `plugins.bundle.config` 插槽注册 key 为 `dsh-compact-codex` 的面板（插件管理器按 npm 包名找 key）。Host 侧对应的是 bundle patch 宿主层插入的根行 `compact-codex-client-anchor`：从 v2.0.0 起该行仅作为空载体运行 `setupSharedUi` 发布 **27 个 `.volatile()` 字段**，绝不实例化 `CodexCompactionEngine`、不注册根 `compaction` 服务、不挂全局监听器也不启定时器（彻底根治双引擎并发）。前端内置与 Host `FIELD_SPECS` 逐项一致的 `CFG_SPECS`（由离线测试 `deepStrictEqual` 守卫），全部 19 个数值控件均配备草稿态精确数值直输框（允许清空与中间态编辑，失焦/回车校验上下限与整数并支持 `Esc` 撤回），保存前执行与后端 `validateCrossFieldConfig` 对齐的跨字段校验；预设栏同时灰显标注 `chat · 不替换`。`modelPolicies` 等高级字段仍走 cordis config。面板只发 `set` / `unset` 补丁并带 `revision`，不自建 HTTP 路由、不改 profile 文件。
+**配置面板与根锚点空载体。** `apply` 里在 `ctx.inject(['slots', 'configForms'], …)` 中取 `configForms.get('compact-codex-client-anchor')`，向 `plugins.bundle.config` 插槽注册 key 为 `dsh-compact-codex` 的面板（插件管理器按 npm 包名找 key）。Host 侧对应的是 bundle patch 宿主层插入的根行 `compact-codex-client-anchor`：从 v2.0.0 起该行仅作为空载体运行 `setupSharedUi` 发布 **28 个 `.volatile()` 字段**，绝不实例化 `CodexCompactionEngine`、不注册根 `compaction` 服务、不挂全局监听器也不启定时器（彻底根治双引擎并发）。前端内置与 Host `FIELD_SPECS` 逐项一致的 `CFG_SPECS`（由离线测试 `deepStrictEqual` 守卫），全部 20 个数值控件均配备草稿态精确数值直输框（允许清空与中间态编辑，失焦/回车校验上下限与整数并支持 `Esc` 撤回），保存前执行与后端 `validateCrossFieldConfig` 对齐的跨字段校验；预设栏同时灰显标注 `chat · 不替换`。`modelPolicies` 等高级字段仍走 cordis config。面板只发 `set` / `unset` 补丁并带 `revision`，不自建 HTTP 路由、不改 profile 文件。
 
 **提示词编辑。** 压前模块底部嵌了一块 `ccx_prompt` 文本域，绑定的就是 `reminderPrompt`（只编辑声明行之后的可配置正文；最前那行代码生成的身份声明 `REMINDER_HEADER` 固定拼在正文前，不进文本域）：显示当前生效值（未覆盖时用客户端 `CFG_DEFAULTS.reminderPrompt`，与 Host 的 `THRESHOLD_REMINDER_TEXT` 逐字一致，有离线断言守卫），编辑写进同一份 `edits`，点击保存时与数值字段一起进 `mutate` 的 `set` 操作。保存成功后锚点行经 `loader/volatile-update` 发布新值，`registerBudgetContext` 的 `pre-step` 每次都会重读 `setting('reminderPrompt', …)`，所以到点的下一步注入的就是改后的全文；只有空白时 `pre-step` 回落默认，不注入空提醒。构造时 `reminderPrompt` 为空或只有空白直接抛错，schema 另有 `pattern(/\S/)` 拦住空串与纯空白。
 
@@ -183,7 +183,12 @@ dsh-compact-codex: 诊断遥测 | Context budget as of this step: about 73571 of
 
 这件事的价值在于**换窗的最佳时机正是缓存已经过期的时候**：那时反正要整段重写，换窗不再额外付缓存代价。在此之前这个判断只能靠猜。
 
-**provider 实报与本地估算的偏差。** dsh 的 `tokenMeter` 用固定 4 字符/token 的启发式（`CHARS_PER_TOKEN`），中文会被低估数倍。插件把 provider 在 `usage` 里报的 `inputTokens` 加上两个缓存字段，与本地估算一比，计算夹紧在 `[0.5, 4.0]` 的 EWMA 平滑校准倍率；开启 `calibrateEstimate`（默认开启）时，该倍率**直接参与后台提醒阈值、隐式硬缓冲与回合尾水位判定**，但不向模型暴露任何数字。每次换窗后通过 `resetWindowCacheBaseline` 置 `awaitingFreshUsage = true` 与 `lastResetAtSeq`，在收到新窗口首个真实模型响应前阻断旧 `usage` 锚点回填，防止换窗瞬间拉歪校准比与缓存基线。
+**provider 实报与本地估算的偏差与防污染机制。** dsh 的 `tokenMeter` 用固定 4 字符/token 的启发式（`CHARS_PER_TOKEN`），中文会被低估数倍，而含大量历史 `reasoning` 的会话又可能被高估。插件在 `observe()` 中通过 `estimateAnchorLocalTokens(measurement, header)` 还原与最近一次 `usage` 精确对齐的纯本地启发式估算 `(surfaceTokens - surfaceDeltaTokens) + toolsEst` 作为分母（绝不把已含 `usage` 的 `measurement.totalTokens` 冒充本地估算），计算夹紧在 `[0.5, 4.0]` 的 EWMA 平滑校准倍率；开启 `calibrateEstimate`（默认开启）时，该倍率**直接参与后台提醒阈值、隐式硬缓冲与回合尾水位判定**，但不向模型暴露任何数字。四重防污染护栏确保校准比不会失真：
+
+1. 遇到 `surfaceDeltaTokens < 0`（例如 `tool-result-pruner` 刚裁剪大段旧工具结果）时自动跳过采样，彻底杜绝剪前 `providerInput` 除以剪后暴跌体积把倍率反向打满 `4.0×`；
+2. 每条 `assistant/message` 仅校准采样一次（`lastCalibratedSeq` 去重），避免同一份旧 `usage` 反复滚入 EWMA；
+3. 切换 `provider/model` 时立即清空旧 `calibration` 与 `windowPrefillBaseline`，避免跨 tokenizer 串用倍率；
+4. 每次换窗后通过 `resetWindowCacheBaseline` 置 `awaitingFreshUsage = true` 与 `lastResetAtSeq` 阻断旧窗口 `usage` 回填；同时在 `tokenMeter` 退回 `baseline.kind === 'estimated'`（真实账单低于本地估算）时，也能安全补读本窗口最新 `assistant/message` 的真实 `usage` 进行向下校准与缓存观测。
 
 **保活默认开启**（`keepalive: true`）。它会在会话空闲时发真实的模型请求（每次只让模型回一个 token）把缓存焐热，**消耗额度**，不需要时可以关掉。规则是：**缓存一旦过期就不救**——那时保活成了整段重写，成本高于等下一次真实请求。保护措施包括前缀下限、每次空闲的保活次数上限、连续失败即停。
 
@@ -212,5 +217,7 @@ dsh 没有「消息进入前」的钩子（`prompt/submit` 那一类不存在）
 
 1. 已经有缓存基线（`lastActivityAt` 非空）；
 2. 距上次真实活动已超过 `cacheTtlMs`——`lastActivityAt` 只在真实模型响应落盘（`assistant/message`）或保活成功时刷新；每次 pre-step 的 `observe` 只更新前缀规模与偏差比（`noteUsage`），不刷新它，否则这个条件永远不成立；
-3. 当前上下文用量不低于 `coldMinTokens`；
+3. 当前上下文用量不低于生效下限 `resolveColdMinTokens(coldMinTokens, coldMinRatio, contextWindow) = max(coldMinTokens, floor(contextWindow × coldMinRatio))`（默认 `coldMinTokens = 100k`、`coldMinRatio = 0.3`，如 1M 窗口生效下限为 `300k`；`coldMinRatio = 0` 或无法获知窗口大小时退回 `coldMinTokens`）；
 4. 账本门槛通过（否则换窗会丢掉没记下来的东西）。
+
+**可观测性。** 每次冷缓存换窗成功都会在宿主 stderr 输出结构化日志（空闲时长、TTL、有效用量、生效下限、模型窗口与比例）；开启 `budgetContext` 时，被大窗口比例下限拦住跳过的冷切也会写明跳过原因。所有换窗入口（冷缓存、`new_context`、上下文溢出、模型切换、回合尾整理、手动 `/compact`）都会在交接正文开头附带一行不含任何预算数字的 `触发方式：…`，由前端 PRISM FM 交接卡抽出并直接展示在收起顶栏与展开元信息中，一眼可辨换窗来源。

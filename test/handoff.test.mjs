@@ -957,7 +957,7 @@ test('readConfigValue：Volatile.get() 取值、未设置回落默认、普通�
 	assert.equal(__test.readConfigValue(undefined, 3600000), 3600000)
 	assert.equal(__test.readConfigValue(false, true), false, '布尔 false 不能被 ?? 吞掉')
 	assert.equal(__test.readConfigValue({ get: () => false }, true), false)
-	assert.deepEqual(__test.UI_CONFIG_FIELDS, ['thresholdRatio', 'headroomTokens', 'auto', 'reminderPrompt', 'ledgerTailSteps', 'newContextCooldownSteps', 'compactionRetries', 'maxOverflowRetries', 'calibrateEstimate', 'bodyAfterPrefix', 'postTurnSwitch', 'postTurnRatio', 'hardBufferRatio', 'handoffTokens', 'handoffActions', 'handoffFiles', 'coldSwitch', 'cacheTtlMs', 'coldMinTokens', 'coldMinRatio', 'keepalive', 'keepaliveAfterMs', 'minCacheReadTokens', 'idleKeepaliveBudget', 'maxConsecutiveFailures', 'checkEveryMs', 'budgetContext', 'budgetRefreshMs'])
+	assert.deepEqual(__test.UI_CONFIG_FIELDS, ['thresholdRatio', 'headroomTokens', 'auto', 'reminderPrompt', 'ledgerTailSteps', 'newContextCooldownSteps', 'compactionRetries', 'maxOverflowRetries', 'calibrateEstimate', 'bodyAfterPrefix', 'postTurnSwitch', 'postTurnRatio', 'hardBufferRatio', 'handoffTokens', 'handoffActions', 'handoffFiles', 'coldSwitch', 'cacheTtlMs', 'coldMinTokens', 'coldMinRatio', 'keepalive', 'keepaliveAfterMs', 'minCacheReadTokens', 'idleKeepaliveBudget', 'maxConsecutiveFailures', 'checkEveryMs', 'budgetContext', 'budgetRefreshMs', 'uiSkin', 'checkUpdates'])
 })
 
 test('锚点行发布的全局即时值随 volatile 更新，非锚点实例不发布也不清空', () => {
@@ -1017,7 +1017,7 @@ test('客户端纯函数：方向 C 交接卡解析 #编号/#窗口/动作/文�
 	assert.equal(t.CFG_DEFAULTS.checkEveryMs, 15000)
 	assert.equal(t.CFG_DEFAULTS.reminderPrompt, __test.THRESHOLD_REMINDER_TEXT, '客户端默认提示词与 Host 默认逐字一致')
 	assert.equal(t.CFG_DEFAULTS.coldMinRatio, 0.3)
-	assert.equal(Object.keys(t.CFG_DEFAULTS).length, 28, '面板默认表覆盖全部 28 个即时字段')
+	assert.equal(Object.keys(t.CFG_DEFAULTS).length, 30, '面板默认表覆盖全部 30 个即时字段')
 	assert.equal(t.ANCHOR_ENTRY_ID, 'compact-codex-client-anchor')
 	assert.deepEqual(mod.inject, ['slots', 'uiConversation'], 'configForms 走可选注入，不拖累交接卡激活')
 })
@@ -1242,7 +1242,7 @@ test('即时配置：ledgerGate 的未记账步数上限随手传入的值收放
 	})
 })
 
-test('客户端配置面板：28 个即时字段都有控件，提示词文本域走同一保存通道', () => {
+test('客户端配置面板：30 个即时字段都有控件，提示词文本域走同一保存通道', () => {
 	const t = loadClientModule().__test
 	assert.deepEqual(Object.keys(t.CFG_DEFAULTS).sort(), [...__test.UI_CONFIG_FIELDS].sort(), '客户端默认表与 Host 即时字段一一对应')
 	const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
@@ -1250,7 +1250,7 @@ test('客户端配置面板：28 个即时字段都有控件，提示词文本�
 	assert.ok(source.includes("h('div', { className: 'ccx_readouts' }, readoutRatio, readoutTtl, readoutFloor, readoutKeep)"), '读数扩为四块：阈值 / TTL / 下限 / 保活预算')
 	assert.ok(source.includes("h('div', { className: 'ccx_console' }, preMod, coldMod, floorMod, keepMod, auxMod)"), '压前与换窗模块排在控制台首位')
 	assert.ok(!source.includes('不在此页') && !source.includes('modelPolicies'), '面板不写管不到的字段与不生效的字段')
-	assert.ok(source.includes('压缩引擎 v2.0.0'))
+	assert.ok(source.includes("压缩引擎 v' + (upd.snapshot.currentVersion || PLUGIN_VERSION)"))
 	const ratioIdx = source.indexOf("var ratioPct = fmtRatioNum(valueOf('thresholdRatio'))")
 	const floorRatioIdx = source.indexOf("var floorRatioPct = fmtRatioNum(valueOf('coldMinRatio'))")
 	assert.ok(ratioIdx > 0 && ratioIdx < source.indexOf("var readoutRatio = h('div'"), '读数用到的阈值比例必须在读数构造之前求值')
@@ -1295,7 +1295,7 @@ test('即时配置：reminderPrompt 即时热生效，空白回落默认，构�
 		const saved = __test.uiState.values
 		try {
 			__test.uiState.values = {}
-			assert.equal(__test.UI_CONFIG_FIELDS.length, 28)
+			assert.equal(__test.UI_CONFIG_FIELDS.length, 30)
 			assert.ok(__test.UI_CONFIG_FIELDS.includes('reminderPrompt'))
 			assert.throws(() => new CodexCompactionEngine({}, { reminderPrompt: '   ' }), /reminderPrompt 必须是非空字符串/)
 			assert.throws(() => new CodexCompactionEngine({}, { reminderPrompt: '' }), /reminderPrompt 必须是非空字符串/)

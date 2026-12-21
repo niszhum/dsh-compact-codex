@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import CodexCompactionPlugin, { CodexCompactionEngine, __test } from '../lib/index.js'
-import { FIELD_SPECS, validateCrossFieldConfig } from '../lib/config.js'
+import { FIELD_SPECS, buildConfigSchema, validateCrossFieldConfig } from '../lib/config.js'
 import { ledgerPath } from '../lib/tools.js'
 import { BACKEND_FROM, discoverPresetFiles, generatePatch, injectConfig, splitAsarPath } from '../sync-presets.mjs'
 import {
@@ -1480,4 +1480,431 @@ test('33. 到点/已提醒豁免 new_context 步数冷却：消除提醒后被�
     const rThreshold = await f3.tool.execute({}, { agent: f3.agent })
     assert.match(rThreshold.detail, /will start/, '实测已达阈值时同样应豁免步数冷却')
   })
+})
+
+test('34. 多皮肤架构与方向 1 牢大冰红茶康师傅瓶形皮肤（契约 / 校验 / 响应式热切换 / VDOM 结构）', () => {
+  // 34a. Host 与 Client 30 项字段规格逐项对齐
+  assert.deepEqual(__test.UI_SKIN_OPTIONS, ['prism', 'mamba-tea', 'deepseek-whale'])
+  assert.equal(__test.DEFAULT_UI_SKIN, 'prism')
+  assert.equal(__test.UI_CONFIG_FIELDS.length, 30)
+  assert.ok(__test.UI_CONFIG_FIELDS.includes('uiSkin'))
+  assert.equal(__test.sanitizeFieldValue('uiSkin', 'mamba-tea'), 'mamba-tea')
+  assert.equal(__test.sanitizeFieldValue('uiSkin', 'prism'), 'prism')
+  assert.equal(__test.sanitizeFieldValue('uiSkin', 'unknown-skin'), 'prism', '非法皮肤值应被 sanitizeFieldValue 安全回落默认 prism')
+  assert.equal(__test.sanitizeFieldValue('uiSkin', 'unknown-skin', 'mamba-tea'), 'mamba-tea', '非法皮肤值优先回落调用方给定的合法 fallback')
+
+  // 34b. Host schemastery volatile 契约校验合法皮肤并拒收非法皮肤
+  const schema = buildConfigSchema()
+  assert.equal(schema({}).uiSkin.get(), undefined)
+  assert.equal(schema({ uiSkin: 'prism' }).uiSkin.get(), 'prism')
+  assert.equal(schema({ uiSkin: 'mamba-tea' }).uiSkin.get(), 'mamba-tea')
+  assert.throws(() => schema({ uiSkin: 'neon-garbage' }), /uiSkin|expected/i, 'Host schema 必须拒收非法 uiSkin')
+  assert.throws(() => schema({ uiSkin: 24 }), /uiSkin|expected/i, 'Host schema 必须拒收非字符串 uiSkin')
+  assert.equal(CodexCompactionPlugin.Config({ uiSkin: 'mamba-tea' }).uiSkin.get(), 'mamba-tea', '插件真实导出 Config 必须包含 uiSkin volatile 字段')
+
+  // 构造可检查 VDOM 树的极简 React 替身（按调用顺序模拟 useState/useRef/useEffect）
+  const loadVdomClient = () => {
+    const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+    let def
+    new Function('window', src)({ __ModuleLoader__: { load(v) { def = v } } })
+    let stateOverrides = {}
+    let callIdx = 0
+    const fakeReact = {
+      Fragment: 'Fragment',
+      createElement(type, props, ...children) {
+        return { type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }
+      },
+      useState(init) {
+        const idx = callIdx++
+        const val = Object.prototype.hasOwnProperty.call(stateOverrides, idx)
+          ? stateOverrides[idx]
+          : (typeof init === 'function' ? init() : init)
+        return [val, () => {}]
+      },
+      useRef(init) { return { current: init } },
+      useEffect() {}
+    }
+    const mod = def.factory((name) => { if (name === 'react') return fakeReact; throw new Error('unexpected require ' + name) })
+    return {
+      mod,
+      renderWith(fn, overrides = {}) { stateOverrides = overrides; callIdx = 0; return fn() }
+    }
+  }
+
+  const walk = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (pred(node)) out.push(node)
+    if (Array.isArray(node.children)) for (const c of node.children) walk(c, pred, out)
+    return out
+  }
+  const hasClass = (n, cls) => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes(cls)
+  const textOfTree = (n) => {
+    if (typeof n === 'string' || typeof n === 'number') return String(n)
+    if (!n || typeof n !== 'object') return ''
+    return (n.children || []).map(textOfTree).join('')
+  }
+
+  const { mod, renderWith } = loadVdomClient()
+  const t = mod.__test
+  assert.deepEqual(t.CFG_SPECS, __test.FIELD_SPECS, '客户端 CFG_SPECS 与 Host FIELD_SPECS 30 项完全一致')
+  assert.equal(t.CFG_DEFAULTS.uiSkin, 'prism')
+  assert.match(t.MAMBA_HERO_IMG, /^data:image\/webp;base64,[A-Za-z0-9+/=]{1000,}$/, '主视觉必须为内嵌 WebP data URI')
+  assert.match(t.MAMBA_BADGE_IMG, /^data:image\/webp;base64,[A-Za-z0-9+/=]{1000,}$/, '瓶标头像必须为内嵌 WebP data URI')
+  assert.equal(t.validateClientEdits({ ...t.CFG_DEFAULTS, uiSkin: 'mamba-tea' }, ['uiSkin']).length, 0)
+  assert.ok(t.validateClientEdits({ ...t.CFG_DEFAULTS, uiSkin: 'bad-skin' }, ['uiSkin']).length > 0, '前端保存前校验必须拦下非法 uiSkin')
+
+  // 34c. skinStore 响应式同步（apply 订阅 configForms，无需打开面板即驱动全局皮肤）
+  t.skinStore.reset()
+  assert.equal(t.skinStore.get(), 'prism')
+  const events = []
+  const unsub = t.skinStore.subscribe((v) => events.push(v))
+  let snapVal = { uiSkin: 'mamba-tea' }
+  let formCb = null
+  const effects = []
+  const fakeForm = {
+    getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: snapVal, user: { uiSkin: 'mamba-tea' } }),
+    subscribe: (fn) => { formCb = fn; return () => { formCb = null } },
+    mutate: async () => true
+  }
+  const fakeCtx = {
+    effect: (fn) => { effects.push(fn()) },
+    uiConversation: { events: { register() {} } },
+    slots: { inject(_n, fn) { fn() }, register() { return () => {} } },
+    inject(_deps, fn) { fn({ configForms: { get: () => fakeForm }, slots: this.slots, effect: this.effect }) }
+  }
+  mod.apply(fakeCtx)
+  assert.equal(t.skinStore.get(), 'mamba-tea', 'apply 订阅 configForms 后应立即同步已保存皮肤')
+  snapVal = { uiSkin: 'prism' }
+  formCb()
+  assert.equal(t.skinStore.get(), 'prism', 'form 推送更新后应热切换皮肤')
+  t.skinStore.setPreview('mamba-tea')
+  assert.equal(t.skinStore.get(), 'mamba-tea', 'preview 仅覆写即时显示')
+  assert.equal(t.skinStore.getPersisted(), 'prism', 'preview 不污染持久化值')
+  t.skinStore.setPreview(null)
+  assert.equal(t.skinStore.get(), 'prism', '清空 preview 后回归持久化皮肤')
+  t.skinStore.setPersisted('non-existent-skin')
+  assert.equal(t.skinStore.get(), 'prism', '非法皮肤自动回落默认 prism')
+  unsub()
+  for (const dispose of effects) if (typeof dispose === 'function') dispose()
+  assert.equal(formCb, null, '插件卸载时应释放皮肤订阅')
+
+  // 34d. 控制台 / 交接卡 / 提醒卡在 prism 与 mamba-tea 下的瓶形 DOM 守卫
+  const makeForm = (skin) => ({
+    getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: { ...t.CFG_DEFAULTS, uiSkin: skin }, user: skin === 'mamba-tea' ? { uiSkin: 'mamba-tea' } : {} }),
+    subscribe: () => () => {},
+    mutate: async () => true
+  })
+  const prismPanel = renderWith(() => t.ConfigPanel({ form: makeForm('prism') }))
+  assert.equal(prismPanel.props['data-ui-skin'], 'prism')
+  assert.ok(walk(prismPanel, (n) => hasClass(n, 'ccx_skinBar')).length === 1, 'prism 控制台显示皮肤切换条')
+  assert.ok(walk(prismPanel, (n) => n.props?.id === 'ccx-uiSkin').length === 1)
+  assert.equal(walk(prismPanel, (n) => hasClass(n, 'ccx_mbCap')).length, 0, 'prism 下绝不混入瓶盖 DOM')
+
+  const mambaPanel = renderWith(() => t.ConfigPanel({ form: makeForm('mamba-tea') }))
+  assert.equal(mambaPanel.props['data-ui-skin'], 'mamba-tea')
+  assert.ok(hasClass(mambaPanel, 'ccx_skin_mamba'))
+  for (const cls of ['ccx_mbCap', 'ccx_mbRing', 'ccx_mbShoulder', 'ccx_mbRib', 'ccx_mbBody', 'ccx_mbBase']) {
+    assert.equal(walk(mambaPanel, (n) => hasClass(n, cls)).length, 1, '牢大冰红茶立瓶控制台缺少结构段：' + cls)
+  }
+  assert.ok(walk(mambaPanel, (n) => n.type === 'svg' && hasClass(n, 'ccx_mbShSvg')).length === 1, '立瓶控制台必须渲染 SVG 弧形瓶肩')
+  assert.ok(walk(mambaPanel, (n) => n.type === 'img' && n.props?.src === t.MAMBA_BADGE_IMG).length === 1, '瓶肩中央镶嵌牢大瓶标图')
+  assert.ok(walk(mambaPanel, (n) => hasClass(n, 'ccx_readouts')).length === 1 && walk(mambaPanel, (n) => hasClass(n, 'ccx_console')).length === 1, '瓶身内保留全部读数与五大通道模块')
+
+  const sampleHandoff = ['# 上下文交接', '触发方式：模型主动换窗（new_context）。', '## 最新请求（原话）', '- `#26293` 用方向1', '当前是第 15 个窗口（上一个是第 14 个）。', '## 上一次助手的最后回复（#26285）', '已生成三套瓶形原型。', '## 进行中 / 受阻的任务', '- **mamba-tea-ui-skin**：皮肤实现（进行中）', '## 最近的动作（旧→新）', '- `#26359` **apply_patch** lib/config.js：completed', '## 文件工作集（最近被改动的）', '- `lib/client.js`（`#26430`）'].join('\n')
+  const handoffCollapsed = renderWith(() => t.HandoffView({ skin: 'mamba-tea', node: { data: { seq: '26450', text: sampleHandoff } } }), { 0: false })
+  assert.equal(handoffCollapsed.props['data-ui-skin'], 'mamba-tea')
+  for (const cls of ['ccc_mbHbar', 'ccc_mbHcap', 'ccc_mbHring', 'ccc_mbHneck', 'ccc_mbHbody', 'ccc_mbHava', 'ccc_mbHbot']) {
+    assert.equal(walk(handoffCollapsed, (n) => hasClass(n, cls)).length, 1, '横卧冰红茶交接条缺少瓶形部件：' + cls)
+  }
+  const handoffExpanded = renderWith(() => t.HandoffView({ skin: 'mamba-tea', node: { data: { seq: '26450', text: sampleHandoff } } }), { 0: true })
+  for (const cls of ['ccc_mbHfBottle', 'ccc_mbHfCap', 'ccc_mbHfSh', 'ccc_mbHfBody', 'ccc_mbHfHero', 'ccc_mbHfBase']) {
+    assert.equal(walk(handoffExpanded, (n) => hasClass(n, cls)).length, 1, '展开立瓶交接卡缺少结构段：' + cls)
+  }
+  assert.ok(walk(handoffExpanded, (n) => n.type === 'img' && n.props?.src === t.MAMBA_HERO_IMG).length === 1, '展开立瓶交接卡内嵌 500mL 主视觉')
+
+  const reminderExpanded = renderWith(() => t.ReminderView({ skin: 'mamba-tea', node: { data: { text: __test.THRESHOLD_REMINDER_TEXT } } }), { 0: true })
+  assert.equal(reminderExpanded.props['data-ui-skin'], 'mamba-tea')
+  for (const cls of ['ccr_mbHbar', 'ccr_mbHcap', 'ccr_mbHring', 'ccr_mbHneck', 'ccr_mbHbody', 'ccr_mbHbot', 'ccr_mbRmBody']) {
+    assert.equal(walk(reminderExpanded, (n) => hasClass(n, cls)).length, 1, '到点提醒随身瓶缺少结构段：' + cls)
+  }
+  assert.ok(textOfTree(reminderExpanded).includes('到点满杯 · 24s'))
+})
+test('35. DeepSeek 娘二头身 Q 版蓝色大肥鱼独立漫画手账皮肤（三皮肤契约 / 实测 WebP / 独立 VDOM / 零瓶形残余）', () => {
+  // 35a. Host 与 Client 三皮肤契约同步
+  assert.deepEqual(__test.UI_SKIN_OPTIONS, ['prism', 'mamba-tea', 'deepseek-whale'])
+  assert.equal(__test.sanitizeFieldValue('uiSkin', 'deepseek-whale'), 'deepseek-whale')
+  assert.equal(__test.sanitizeFieldValue('uiSkin', 'bad', 'deepseek-whale'), 'deepseek-whale')
+  const schema = buildConfigSchema()
+  assert.equal(schema({ uiSkin: 'deepseek-whale' }).uiSkin.get(), 'deepseek-whale')
+  assert.equal(CodexCompactionPlugin.Config({ uiSkin: 'deepseek-whale' }).uiSkin.get(), 'deepseek-whale')
+
+  const loadVdomClient = () => {
+    const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+    let def
+    new Function('window', src)({ __ModuleLoader__: { load(v) { def = v } } })
+    let stateOverrides = {}
+    let callIdx = 0
+    const fakeReact = {
+      Fragment: 'Fragment',
+      createElement(type, props, ...children) {
+        return { type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }
+      },
+      useState(init) {
+        const idx = callIdx++
+        const val = Object.prototype.hasOwnProperty.call(stateOverrides, idx)
+          ? stateOverrides[idx]
+          : (typeof init === 'function' ? init() : init)
+        return [val, () => {}]
+      },
+      useRef(init) { return { current: init } },
+      useEffect() {}
+    }
+    const mod = def.factory((name) => { if (name === 'react') return fakeReact; throw new Error('unexpected require ' + name) })
+    return { mod, renderWith(fn, overrides = {}) { stateOverrides = overrides; callIdx = 0; return fn() } }
+  }
+  const walk = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (pred(node)) out.push(node)
+    if (Array.isArray(node.children)) for (const c of node.children) walk(c, pred, out)
+    return out
+  }
+  const hasClass = (n, cls) => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes(cls)
+  const textOfTree = (n) => (typeof n === 'string' || typeof n === 'number') ? String(n) : (!n || typeof n !== 'object') ? '' : (n.children || []).map(textOfTree).join('')
+  const decodeWebpSize = (uri) => {
+    const buf = Buffer.from(uri.split(',')[1], 'base64')
+    assert.equal(buf.toString('ascii', 0, 4), 'RIFF')
+    assert.equal(buf.toString('ascii', 8, 12), 'WEBP')
+    const chunk = buf.toString('ascii', 12, 16)
+    if (chunk === 'VP8 ') return [buf.readUInt16LE(26) & 0x3fff, buf.readUInt16LE(28) & 0x3fff]
+    if (chunk === 'VP8X') return [1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)), 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16))]
+    throw new Error('unexpected webp chunk ' + chunk)
+  }
+
+  const { mod, renderWith } = loadVdomClient()
+  const t = mod.__test
+  assert.deepEqual(t.CFG_SPECS, __test.FIELD_SPECS, '客户端 CFG_SPECS 与 Host FIELD_SPECS 三皮肤对齐')
+  assert.equal(t.normalizeUiSkin('deepseek-whale'), 'deepseek-whale', 'normalizeUiSkin 必须支持 deepseek-whale')
+  assert.equal(t.validateClientEdits({ ...t.CFG_DEFAULTS, uiSkin: 'deepseek-whale' }, ['uiSkin']).length, 0)
+  assert.deepEqual(decodeWebpSize(t.WHALE_HERO_IMG), [640, 360], 'Q 版吃白饭主视觉 WebP 尺寸应为 640x360')
+  assert.deepEqual(decodeWebpSize(t.WHALE_BADGE_IMG), [200, 200], 'Q 版正脸头像 WebP 尺寸应为 200x200')
+
+  // 35b. skinStore 三皮肤热切与预览回退
+  t.skinStore.reset()
+  t.skinStore.setPersisted('deepseek-whale')
+  assert.equal(t.skinStore.get(), 'deepseek-whale')
+  t.skinStore.setPreview('mamba-tea')
+  assert.equal(t.skinStore.get(), 'mamba-tea')
+  assert.equal(t.skinStore.getPersisted(), 'deepseek-whale')
+  t.skinStore.setPreview(null)
+  assert.equal(t.skinStore.get(), 'deepseek-whale')
+
+  // 35c. 独立原创漫画干饭手账控制台（非对称双栏明信片舞台 + 2x2 读数 + 结账托盘，零瓶形残余）
+  const whaleForm = {
+    getSnapshot: () => ({ status: 'ready', writable: true, revision: 3, value: { ...t.CFG_DEFAULTS, uiSkin: 'deepseek-whale' }, user: { uiSkin: 'deepseek-whale' } }),
+    subscribe: () => () => {},
+    mutate: async () => true
+  }
+  const whalePanel = renderWith(() => t.ConfigPanel({ form: whaleForm }))
+  assert.equal(whalePanel.props['data-ui-skin'], 'deepseek-whale')
+  for (const cls of ['ccx_skin_whale', 'ccx_whBook', 'ccx_whBookTop', 'ccx_whLaceTop', 'ccx_whStage', 'ccx_whPostcard', 'ccx_whTape', 'ccx_whPhotoFrame', 'ccx_whSpeech', 'ccx_whHeroHead', 'ccx_whMain', 'ccx_whTray']) {
+    assert.equal(walk(whalePanel, (n) => hasClass(n, cls)).length, 1, '独立 Q 版手账控制台缺少部件：' + cls)
+  }
+  for (const forbidden of ['ccx_whSpout', 'ccx_whCrown', 'ccx_whTail', 'ccx_mbCap']) {
+    assert.equal(walk(whalePanel, (n) => hasClass(n, forbidden)).length, 0, '严禁残余牢大瓶形模板结构：' + forbidden)
+  }
+  assert.equal(walk(whalePanel, (n) => n.type === 'img' && n.props?.src === t.WHALE_HERO_IMG).length, 1, '左翼明信片须展示 Q 版举白饭碗 16:9 主视觉')
+  assert.equal(walk(whalePanel, (n) => n.type === 'img' && n.props?.src === t.WHALE_BADGE_IMG).length, 1, '明信片对白条须展示 Q 版正脸头像')
+  assert.equal(walk(whalePanel, (n) => n.props?.['data-skin-option']).length, 3, '皮肤切换器应列出全部 3 套皮肤')
+
+  // 35d. 漫画贴纸探头对白气泡交接卡 + 展开蓝白活页手账 + 无分段纯文本兜底页脚
+  const sampleHandoff = ['# 上下文交接', '触发方式：模型主动换窗（new_context）。', '## 最新请求（原话）', '- `#27001` 做蓝色大肥鱼皮肤', '当前是第 16 个窗口（上一个是第 15 个）。', '## 上一次助手的最后回复（#26999）', '已准备就绪。', '## 进行中 / 受阻的任务', '- **whale-skin**：手账重构（进行中）', '## 最近的动作（旧→新）', '- `#27002` **edit** lib/client.js：ok', '## 文件工作集（最近被改动的）', '- `lib/client.js`（`#27002`）'].join('\n')
+  const hfCollapsed = renderWith(() => t.HandoffView({ skin: 'deepseek-whale', node: { data: { seq: '27010', text: sampleHandoff } } }), { 0: false })
+  assert.equal(hfCollapsed.props['data-ui-skin'], 'deepseek-whale')
+  for (const cls of ['ccc_whCard', 'ccc_whSticker', 'ccc_whStickerBow', 'ccc_whBubble', 'ccc_whJump', 'ccc_whToggle']) {
+    assert.equal(walk(hfCollapsed, (n) => hasClass(n, cls)).length, 1, '漫画对白气泡交接卡缺少部件：' + cls)
+  }
+  assert.equal(walk(hfCollapsed, (n) => hasClass(n, 'ccc_whHtail')).length, 0, '折叠交接卡不应套用横卧瓶/横卧鱼模板')
+  const hfExpanded = renderWith(() => t.HandoffView({ skin: 'deepseek-whale', node: { data: { seq: '27010', text: sampleHandoff } } }), { 0: true })
+  for (const cls of ['ccc_whNotebook', 'ccc_whNbHead', 'ccc_whNbLace', 'ccc_whNbBody', 'ccc_whNbHero', 'ccc_whNbPic', 'ccc_whNbFoot']) {
+    assert.equal(walk(hfExpanded, (n) => hasClass(n, cls)).length, 1, '展开蓝白活页手账缺少结构段：' + cls)
+  }
+  assert.equal(walk(hfExpanded, (n) => n.type === 'img' && n.props?.src === t.WHALE_HERO_IMG).length, 1, '展开活页手账须展示 Q 版吃白饭插画')
+  const hfPlain = renderWith(() => t.HandoffView({ skin: 'deepseek-whale', node: { data: { seq: '27011', text: '无分段纯文本交接' } } }), { 0: true })
+  assert.equal(walk(hfPlain, (n) => hasClass(n, 'ccc_whNbFoot')).length, 1, '无分段纯文本兜底态仍保留手账复制页脚')
+
+  // 35e. 奶油蜂蜜饭点便利贴提醒卡 + 横线撕边便签纸展开态
+  const remExpanded = renderWith(() => t.ReminderView({ skin: 'deepseek-whale', node: { data: { text: __test.THRESHOLD_REMINDER_TEXT } } }), { 0: true })
+  assert.equal(remExpanded.props['data-ui-skin'], 'deepseek-whale')
+  for (const cls of ['ccr_whMemo', 'ccr_whMemoTape', 'ccr_whMemoAva', 'ccr_whMemoBadge', 'ccr_whMemoBtn', 'ccr_whMemoSheet', 'ccr_whMemoTear', 'ccr_whMemoIn']) {
+    assert.equal(walk(remExpanded, (n) => hasClass(n, cls)).length, 1, '奶油饭点便利贴提醒卡缺少部件：' + cls)
+  }
+  assert.ok(textOfTree(remExpanded).includes('该添白饭 · 到点提醒'))
+})
+
+test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / 双源合并 / 缓存冷却 / RPC 鉴权 / 浮卡与徽章）', async () => {
+  // 36a. 单一事实源：package.json、Host readInstalledVersion() 与 Client PLUGIN_VERSION 必须完全一致
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(__test.readInstalledVersion(), pkg.version, 'Host readInstalledVersion 必须等于 package.json version')
+  assert.equal(__test.sanitizeFieldValue('checkUpdates', false), false)
+  assert.equal(__test.sanitizeFieldValue('checkUpdates', 'bad'), true)
+  assert.equal(CodexCompactionPlugin.Config({ checkUpdates: false }).checkUpdates.get(), false)
+
+  // 36b. SemVer 2.0.0 比较矩阵
+  assert.equal(__test.compareSemver('2.2.0', '2.1.0'), 1)
+  assert.equal(__test.compareSemver('v2.1.0', '2.1.0'), 0)
+  assert.equal(__test.compareSemver('2.1.0-rc.1', '2.1.0'), -1)
+  assert.equal(__test.compareSemver('2.1.0-rc.10', '2.1.0-rc.2'), 1)
+  assert.equal(__test.compareSemver('2.1.0+build.9', '2.1.0'), 0)
+  assert.equal(__test.compareSemver('not-a-ver', '2.1.0'), null)
+
+  // 36c. 外跳链接安全白名单（拦截非 github.com 与危险协议）
+  assert.equal(__test.sanitizeReleaseUrl('https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0'), 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0')
+  assert.equal(__test.sanitizeReleaseUrl('javascript:alert(1)'), __test.RELEASES_URL)
+  assert.equal(__test.sanitizeReleaseUrl('http://github.com/niszhum/dsh-compact-codex'), __test.RELEASES_URL)
+  assert.equal(__test.sanitizeReleaseUrl('https://evil.example/phish'), __test.RELEASES_URL)
+
+  // 36d. 双源合并策略：raw package.json 领先于旧 Release 时仍能检出新版本；新 Release 齐平时附带日志与直达链接
+  const mergedPkgAhead = __test.mergeRemoteVersionSources('2.1.0', { version: '2.2.0' }, { tag_name: 'v1.9.1', name: 'old', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v1.9.1' })
+  assert.equal(mergedPkgAhead.hasUpdate, true)
+  assert.equal(mergedPkgAhead.latestVersion, '2.2.0')
+  assert.equal(mergedPkgAhead.source, 'package.json')
+  assert.equal(mergedPkgAhead.releaseUrl, __test.REPO_URL)
+
+  const mergedRel = __test.mergeRemoteVersionSources('2.1.0', { version: '2.2.0' }, { tag_name: 'v2.2.0', name: 'v2.2.0 正式版', body: '# 标题\n- 优化缓存\n- 新增主题', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0', published_at: '2026-12-22T00:00:00Z' })
+  assert.equal(mergedRel.hasUpdate, true)
+  assert.equal(mergedRel.source, 'github-release')
+  assert.equal(mergedRel.releaseName, 'v2.2.0 正式版')
+  assert.ok(mergedRel.releaseNotes.includes('优化缓存'))
+  assert.equal(mergedRel.releaseUrl, 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0')
+
+  const mergedUpToDate = __test.mergeRemoteVersionSources('2.1.0', { version: '2.1.0' }, null)
+  assert.equal(mergedUpToDate.hasUpdate, false)
+  assert.equal(mergedUpToDate.status, 'up-to-date')
+  assert.equal(__test.mergeRemoteVersionSources('2.1.0', null, null), undefined)
+
+  // 36e. createUpdateChecker：并发去重、6h 缓存、force 绕过缓存、关闭开关零外网、失败冷却与单源容错
+  let clock = 1_700_000_000_000
+  let fetchCalls = 0
+  let enabled = true
+  const notified = []
+  const checker = __test.createUpdateChecker({
+    currentVersion: '2.1.0',
+    now: () => clock,
+    cacheTtlMs: 60_000,
+    errorTtlMs: 10_000,
+    isEnabled: () => enabled,
+    onUpdateAvailable: (s) => notified.push(s.latestVersion),
+    async fetchImpl(url) {
+      fetchCalls += 1
+      if (url.includes('releases/latest')) return { ok: false, status: 403, async json() { return {} } }
+      return { ok: true, status: 200, async json() { return { version: '2.3.0' } } }
+    }
+  })
+  const [r1, r2] = await Promise.all([checker.check(), checker.check()])
+  assert.equal(fetchCalls, 2, '单次双源并发去重只应各请求 1 次（总计 2 次）')
+  assert.equal(r1.hasUpdate, true)
+  assert.equal(r2.latestVersion, '2.3.0')
+  assert.deepEqual(notified, ['2.3.0'], '同一版本只通知一次')
+  // 命中缓存不再发外网请求
+  await checker.check()
+  assert.equal(fetchCalls, 2, '缓存有效期内不应重复发起网络请求')
+  // force=true 强制绕过缓存重新检查
+  await checker.check({ force: true })
+  assert.equal(fetchCalls, 4, 'force=true 必须绕过缓存重新发请求')
+  assert.deepEqual(notified, ['2.3.0'], '重复检测到相同新版本不重复刷日志')
+  // 关闭自动检查开关时，非强制检查不发请求
+  enabled = false
+  clock += 120_000
+  const disabledSnap = await checker.check()
+  assert.equal(disabledSnap.status, 'disabled')
+  assert.equal(fetchCalls, 4, '关闭 checkUpdates 时非强制检查零外网请求')
+  checker.dispose()
+
+  // 36f. registerUpdateNotifier 挂载 /compact-codex RPC：严格校验 owner 权限与未知方法拒收
+  const handlers = new Map()
+  const fakeCtx = {
+    logger: () => ({ info() {} }),
+    inject(deps, cb) {
+      assert.deepEqual(deps, ['connection', 'webServer'])
+      cb({ connection: { rpc: { handle(ch, fn) { handlers.set(ch, fn) } } } })
+    }
+  }
+  const regChecker = __test.registerUpdateNotifier(fakeCtx, {
+    autoStart: false,
+    currentVersion: '2.1.0',
+    async fetchImpl(url) {
+      if (url.includes('releases/latest')) return { ok: true, status: 200, async json() { return { tag_name: 'v2.4.0', name: 'v2.4.0 新特性', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.4.0', body: '重构更新提醒' } } }
+      return { ok: true, status: 200, async json() { return { version: '2.4.0' } } }
+    }
+  })
+  const rpcFn = handlers.get(__test.UPDATE_RPC_CHANNEL)
+  assert.equal(typeof rpcFn, 'function', '锚点行必须注册 /compact-codex RPC 通道')
+  const forbiddenRes = await rpcFn(__test.UPDATE_RPC_METHOD, {}, undefined, { principal: { kind: 'guest' } })
+  assert.equal(forbiddenRes.ok, false)
+  assert.equal(forbiddenRes.error.code, 'compact-codex/forbidden')
+  const unknownRes = await rpcFn('bad-method', {}, undefined, { principal: { kind: 'owner' } })
+  assert.equal(unknownRes.ok, false)
+  assert.equal(unknownRes.error.code, 'compact-codex/unknown-method')
+  const okRes = await rpcFn(__test.UPDATE_RPC_METHOD, { force: true }, undefined, { principal: { kind: 'owner' } })
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.value.hasUpdate, true)
+  assert.equal(okRes.value.latestVersion, '2.4.0')
+  regChecker.dispose()
+
+  // 36g. Client 侧 PLUGIN_VERSION 对齐、updateStore 状态流转与三入口 VDOM 验收
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  let def
+  new Function('window', src)({ __ModuleLoader__: { load(v) { def = v } } })
+  const fakeReact = {
+    Fragment: 'Fragment',
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }
+    },
+    useState(init) { return [typeof init === 'function' ? init() : init, () => {}] },
+    useRef(init) { return { current: init } },
+    useEffect() {}
+  }
+  const mod = def.factory((name) => { if (name === 'react') return fakeReact; throw new Error('unexpected require ' + name) })
+  const t = mod.__test
+  const walk = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (pred(node)) out.push(node)
+    if (Array.isArray(node.children)) for (const c of node.children) walk(c, pred, out)
+    return out
+  }
+  const hasClass = (n, cls) => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes(cls)
+
+  assert.equal(t.PLUGIN_VERSION, pkg.version, '客户端 PLUGIN_VERSION 必须与 package.json version 严格一致')
+  assert.equal(t.safeGithubHref('javascript:alert(1)'), __test.RELEASES_URL)
+  t.updateStore.reset()
+  assert.equal(t.UpdateOverlay({ skin: 'prism' }), null, '无更新时全局浮卡必须返回 null（零 DOM 干扰）')
+  assert.equal(t.PluginDetailUpdateBadge({ subject: { kind: 'bundle', pkg: { name: 'dsh-compact-codex' } } }), null)
+
+  t.updateStore.setSnapshot({ status: 'update-available', currentVersion: pkg.version, latestVersion: '2.5.0', hasUpdate: true, releaseUrl: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.5.0', releaseName: 'v2.5.0', checkedAt: Date.now() })
+  for (const sk of ['prism', 'mamba-tea', 'deepseek-whale']) {
+    const ov = t.UpdateOverlay({ skin: sk })
+    assert.ok(ov !== null && ov.props['data-ui-skin'] === sk, '浮卡应响应皮肤：' + sk)
+  }
+  const whaleOv = t.UpdateOverlay({ skin: 'deepseek-whale' })
+  assert.equal(walk(whaleOv, (n) => hasClass(n, 'ccu_tape')).length, 1, '大肥鱼浮卡应带斜贴和纸胶带')
+  const badgeSelf = t.PluginDetailUpdateBadge({ subject: { kind: 'bundle', pkg: { name: 'dsh-compact-codex' } } })
+  assert.ok(badgeSelf !== null && badgeSelf.props['data-compact-codex-update-badge'] === '2.5.0')
+  assert.equal(t.PluginDetailUpdateBadge({ subject: { kind: 'bundle', pkg: { name: 'other-plugin' } } }), null, '详情徽章严禁误挂其他插件')
+
+  // 忽略 v2.5.0 后浮卡隐藏，但若发现更新的 v2.6.0 则重新浮出；关闭 checkUpdates 后也隐藏
+  t.updateStore.dismissVersion('2.5.0')
+  assert.equal(t.UpdateOverlay({ skin: 'prism' }), null, '忽略当前最新版本后浮卡必须隐藏')
+  t.updateStore.setSnapshot({ status: 'update-available', currentVersion: pkg.version, latestVersion: '2.6.0', hasUpdate: true, releaseUrl: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.6.0' })
+  assert.ok(t.UpdateOverlay({ skin: 'prism' }) !== null, '出现更高新版本 v2.6.0 时浮卡必须重新提醒')
+  t.updateStore.setEnabled(false)
+  assert.equal(t.UpdateOverlay({ skin: 'prism' }), null, '关闭 checkUpdates 后浮卡必须隐藏')
+  t.updateStore.setEnabled(true)
+
+  // 三皮肤配置面板均包含更新状态条与 ccx-checkUpdates 开关
+  for (const sk of ['prism', 'mamba-tea', 'deepseek-whale']) {
+    const panel = t.ConfigPanel({ form: { getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: { ...t.CFG_DEFAULTS, uiSkin: sk }, user: {} }), subscribe: () => () => {}, mutate: async () => true } })
+    assert.equal(walk(panel, (n) => hasClass(n, 'ccx_updBar')).length, 1, sk + ' 配置面板缺少版本更新条')
+    assert.equal(walk(panel, (n) => n.props?.id === 'ccx-checkUpdates').length, 1, sk + ' 配置面板缺少 checkUpdates 开关')
+  }
+  t.updateStore.reset()
 })

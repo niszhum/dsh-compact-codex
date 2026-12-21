@@ -1,6 +1,6 @@
 {
   "name": "dsh-compact-codex",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "description": "Codex 风格压缩后端：以可拆卸插件形式替换 dsh 的 ctx.compaction 服务，覆盖全部编程与工具型 agent preset（不替换纯聊天模式 preset-chat）。",
   "type": "module",
   "private": true,
@@ -30,7 +30,9 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-plugin-manager"
       ]

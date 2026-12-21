@@ -1566,11 +1566,56 @@ test('34. 多皮肤架构与方向 1 牢大冰红茶康师傅瓶形皮肤（契�
     subscribe: (fn) => { formCb = fn; return () => { formCb = null } },
     mutate: async () => true
   }
+  // 对齐宿主 dsh-client-ui-slots SlotCore.register 的真实 keyed/list 校验规则。
+  const createStrictSlots = () => {
+    const specs = {
+      'conversation.chat.node': { kind: 'keyed', scope: 'session' },
+      'plugins.bundle.config': { kind: 'keyed', scope: 'root' },
+      'shell.overlay': { kind: 'list', scope: 'root' },
+      'plugins.detail.badge': { kind: 'list', scope: 'root' }
+    }
+    const entries = new Map(Object.keys(specs).map((k) => [k, []]))
+    return {
+      entries,
+      inject(name, fn) {
+        if (!specs[name]) throw new Error(`slot "${name}" is not declared`)
+        const d = fn()
+        effects.push(d)
+        return d
+      },
+      register(options, component) {
+        const spec = specs[options?.name]
+        if (!spec) throw new Error(`slot "${options?.name}" is not declared`)
+        const list = entries.get(options.name)
+        const prio = options.priority ?? 0
+        if (spec.kind === 'keyed') {
+          if (options.key === undefined) throw new Error(`keyed slot "${options.name}" requires options.key`)
+          if (list.some((e) => e.options.key === options.key && (e.options.priority ?? 0) === prio)) {
+            throw new Error(`keyed slot "${options.name}" already has an entry for key "${options.key}"`)
+          }
+        } else if (spec.kind === 'list') {
+          if (options.id === undefined) throw new Error(`list slot "${options.name}" requires options.id`)
+          if (list.some((e) => e.options.id === options.id && (e.options.priority ?? 0) === prio)) {
+            throw new Error(`list slot "${options.name}" already has an entry with id "${options.id}"`)
+          }
+        }
+        const rec = { options, component }
+        list.push(rec)
+        return () => {
+          const idx = list.indexOf(rec)
+          if (idx !== -1) list.splice(idx, 1)
+        }
+      }
+    }
+  }
+  const strictSlots = createStrictSlots()
   const fakeCtx = {
     effect: (fn) => { effects.push(fn()) },
     uiConversation: { events: { register() {} } },
-    slots: { inject(_n, fn) { fn() }, register() { return () => {} } },
-    inject(_deps, fn) { fn({ configForms: { get: () => fakeForm }, slots: this.slots, effect: this.effect }) }
+    slots: strictSlots,
+    inject(deps, fn) {
+      if (deps.includes('configForms')) fn({ configForms: { get: () => fakeForm }, slots: this.slots, effect: this.effect })
+    }
   }
   mod.apply(fakeCtx)
   assert.equal(t.skinStore.get(), 'mamba-tea', 'apply 订阅 configForms 后应立即同步已保存皮肤')
@@ -1905,6 +1950,101 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
     const panel = t.ConfigPanel({ form: { getSnapshot: () => ({ status: 'ready', writable: true, revision: 1, value: { ...t.CFG_DEFAULTS, uiSkin: sk }, user: {} }), subscribe: () => () => {}, mutate: async () => true } })
     assert.equal(walk(panel, (n) => hasClass(n, 'ccx_updBar')).length, 1, sk + ' 配置面板缺少版本更新条')
     assert.equal(walk(panel, (n) => n.props?.id === 'ccx-checkUpdates').length, 1, sk + ' 配置面板缺少 checkUpdates 开关')
+  }
+  t.updateStore.reset()
+
+  // 36h. 客户端 apply() 严格满足 DSH 宿主 SlotCore 契约（keyed 用 options.key、list 用 options.id、零同步报错、连接就绪自动同步与热卸载释放）
+  const slotSpecs = {
+    'conversation.chat.node': { kind: 'keyed', scope: 'session' },
+    'plugins.bundle.config': { kind: 'keyed', scope: 'root' },
+    'shell.overlay': { kind: 'list', scope: 'root' },
+    'plugins.detail.badge': { kind: 'list', scope: 'root' }
+  }
+  const slotTable = new Map(Object.keys(slotSpecs).map((k) => [k, []]))
+  const disposers = []
+  let connState = 'connecting'
+  let connCb = null
+  const rpcCalls = []
+  const strictSlots = {
+    inject(name, fn) {
+      if (!slotSpecs[name]) throw new Error(`slot "${name}" is not declared`)
+      const d = fn()
+      disposers.push(d)
+      return d
+    },
+    register(options, component) {
+      const spec = slotSpecs[options?.name]
+      if (!spec) throw new Error(`slot "${options?.name}" is not declared`)
+      const bucket = slotTable.get(options.name)
+      const prio = options.priority ?? 0
+      if (spec.kind === 'keyed') {
+        if (options.key === undefined) throw new Error(`keyed slot "${options.name}" requires options.key`)
+        if (bucket.some((e) => e.options.key === options.key && (e.options.priority ?? 0) === prio)) {
+          throw new Error(`keyed slot "${options.name}" already has an entry for key "${options.key}"`)
+        }
+      } else if (spec.kind === 'list') {
+        if (options.id === undefined) throw new Error(`list slot "${options.name}" requires options.id`)
+        if (options.key !== undefined) throw new Error(`list slot "${options.name}" must not pass options.key`)
+        if (bucket.some((e) => e.options.id === options.id && (e.options.priority ?? 0) === prio)) {
+          throw new Error(`list slot "${options.name}" already has an entry with id "${options.id}"`)
+        }
+      }
+      const rec = { options, component }
+      bucket.push(rec)
+      return () => {
+        const idx = bucket.indexOf(rec)
+        if (idx !== -1) bucket.splice(idx, 1)
+      }
+    }
+  }
+  const strictCtx = {
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+    uiConversation: { events: { register() {} } },
+    slots: strictSlots,
+    inject(deps, fn) {
+      if (deps.includes('configForms')) {
+        fn({
+          slots: strictSlots,
+          configForms: { get: () => ({ getSnapshot: () => ({ value: { uiSkin: 'deepseek-whale', checkUpdates: true } }), subscribe: () => () => {} }) },
+          effect: this.effect
+        })
+      }
+      if (deps.includes('connection')) {
+        fn({
+          connection: {
+            state: { getSnapshot: () => connState, subscribe: (cb) => { connCb = cb; return () => { connCb = null } } },
+            rpc: {
+              async call(channel, method, payload) {
+                rpcCalls.push({ channel, method, payload })
+                return {
+                  ok: true,
+                  value: { status: 'update-available', currentVersion: pkg.version, latestVersion: '2.9.0', hasUpdate: true, releaseUrl: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.9.0', releaseName: 'v2.9.0', checkedAt: Date.now() }
+                }
+              }
+            }
+          },
+          effect: this.effect
+        })
+      }
+    }
+  }
+  mod.apply(strictCtx)
+  assert.deepEqual(slotTable.get('conversation.chat.node').map((e) => e.options.key), ['compact-codex-handoff', t.REMINDER_KIND])
+  assert.deepEqual(slotTable.get('plugins.bundle.config').map((e) => e.options.key), [t.BUNDLE_KEY])
+  assert.deepEqual(slotTable.get('shell.overlay').map((e) => e.options.id), [t.BUNDLE_KEY + '-update-overlay'])
+  assert.deepEqual(slotTable.get('plugins.detail.badge').map((e) => e.options.id), [t.BUNDLE_KEY + '-update-badge'])
+  assert.equal(rpcCalls.length, 0, '连接尚未 connected 时不应抢发 RPC')
+  connState = 'connected'
+  connCb()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(rpcCalls.length, 1, '连接进入 connected 后应自动拉取一次版本检查 RPC')
+  assert.equal(rpcCalls[0].channel, __test.UPDATE_RPC_CHANNEL)
+  assert.equal(rpcCalls[0].method, __test.UPDATE_RPC_METHOD)
+  assert.equal(t.updateStore.get().snapshot.latestVersion, '2.9.0')
+  for (const d of disposers.splice(0)) if (typeof d === 'function') d()
+  assert.equal(connCb, null, '热卸载必须释放 connection 状态订阅')
+  for (const [slotName, list] of slotTable.entries()) {
+    assert.equal(list.length, 0, '热卸载必须清空 slot 注册：' + slotName)
   }
   t.updateStore.reset()
 })

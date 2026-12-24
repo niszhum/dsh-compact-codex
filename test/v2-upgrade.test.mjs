@@ -2048,3 +2048,38 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
   }
   t.updateStore.reset()
 })
+
+test('DSH 0.4+ 兼容：prepareBaseCompactionConfig 在支持 quoteTokens 且移除 compactionRetries 的基类下正确注入与清洗', () => {
+  const schema04 = {
+    dict: {
+      thresholdRatio: {}, headroomTokens: {}, quoteTokens: {}, maxTokens: {}, auto: {},
+      modelPolicies: { inner: { dict: { provider: {}, model: {}, quoteTokens: {}, maxOverflowRetries: {} } } }
+    }
+  }
+  const { superConfig, policyRetries } = __test.prepareBaseCompactionConfig(
+    { modelPolicies: [{ provider: 'p1', model: 'm1', compactionRetries: 3, maxOverflowRetries: 2 }] },
+    { initialRatio: 0.8, headroomInit: 16384, maxTokens: 16384 },
+    schema04
+  )
+  assert.equal(superConfig.quoteTokens, 0)
+  assert.equal(superConfig.modelPolicies[0].quoteTokens, 0)
+  assert.equal('compactionRetries' in superConfig.modelPolicies[0], false)
+  assert.equal(superConfig.modelPolicies[0].maxOverflowRetries, 2)
+  assert.equal(policyRetries.get('p1\0m1'), 3)
+
+  const schema03 = {
+    dict: {
+      thresholdRatio: {}, headroomTokens: {}, maxTokens: {}, compactionRetries: {}, auto: {},
+      modelPolicies: { inner: { dict: { provider: {}, model: {}, compactionRetries: {}, maxOverflowRetries: {} } } }
+    }
+  }
+  const r03 = __test.prepareBaseCompactionConfig(
+    { modelPolicies: [{ provider: 'p1', model: 'm1', compactionRetries: 3 }] },
+    { initialRatio: 0.8, headroomInit: 16384, maxTokens: 16384 },
+    schema03
+  )
+  assert.equal('quoteTokens' in r03.superConfig, false)
+  assert.equal('quoteTokens' in r03.superConfig.modelPolicies[0], false)
+  assert.equal(r03.superConfig.modelPolicies[0].compactionRetries, 3)
+  assert.equal(r03.policyRetries.get('p1\0m1'), 3)
+})

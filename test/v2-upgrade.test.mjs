@@ -157,8 +157,8 @@ test('2. 预算静默红线：开启 budgetContext=true 时仅写宿主日志与
 
 test('3. 后台硬缓冲强收口无数字，且在 threshold===pressureBudget 时不误触', async () => {
   await withLedgerHome(async () => {
-    // 3a: W=600k, reserved=150k, ratio=0.8 -> threshold=450k===pressureBudget -> hardBufferTokens 应为 undefined
-    const clamped = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0, hardBufferRatio: 0.94 }, { provider: 'p', model: 'm' }, 600_000, 150_000)
+    // 3a: W=600k, headroom=150k, ratio=0.8 -> threshold=450k===pressureBudget -> hardBufferTokens 应为 undefined
+    const clamped = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 150_000, hardBufferRatio: 0.94 }, { provider: 'p', model: 'm' }, 600_000, 150_000)
     assert.equal(clamped.thresholdTokens, 450_000)
     assert.equal(clamped.hardBufferTokens, undefined, '无缓冲余量时不误设硬缓冲点')
 
@@ -432,10 +432,10 @@ test('12. EWMA 平滑 calibration 校准与 BodyAfterPrefix 增量水位视角',
   // measureEffectiveTokens 启用校准时放大未实测估算
   assert.equal(__test.measureEffectiveTokens({ totalTokens: 10_000 }, st, true), 27_000)
   assert.equal(__test.measureEffectiveTokens({ totalTokens: 10_000 }, st, false), 10_000)
-  // BodyAfterPrefix：prefill=100k, window=400k, reserved=50k -> pressureBudget=350k, bodySpan=250k -> 100k + 250k*0.8 = 300k
+  // BodyAfterPrefix：prefill=100k, window=400k, headroom=50k -> pressureBudget=350k, bodySpan=250k -> 100k + 250k*0.8 = 300k
   const st2 = initialCacheState()
   st2.windowPrefillBaseline = 100_000
-  const spec = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0, bodyAfterPrefix: true }, { provider: 'p', model: 'm' }, 400_000, 50_000, st2)
+  const spec = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 50_000, bodyAfterPrefix: true }, { provider: 'p', model: 'm' }, 400_000, 50_000, st2)
   assert.equal(spec.thresholdTokens, 300_000)
   assert.equal(spec.prefillBaseline, 100_000)
 })
@@ -2082,4 +2082,235 @@ test('DSH 0.4+ 兼容：prepareBaseCompactionConfig 在支持 quoteTokens 且移
   assert.equal('quoteTokens' in r03.superConfig.modelPolicies[0], false)
   assert.equal(r03.superConfig.modelPolicies[0].compactionRetries, 3)
   assert.equal(r03.policyRetries.get('p1\0m1'), 3)
+})
+
+test('37. v2.1.2 独立审查缺陷全链路回归（DSH 0.4 压力公式 / 单步保活采样 / workingDirectory 与独立主机 / auto:false 双路守卫 / 复合 PTC 自指 / 更新器取消隔离 / Hooks 恒定）', async () => {
+  // F1: DeepSeek 1M/256k 与 128k/128k 路由在 DSH 0.4 下不因 reservedCompletionTokens 锁死阈值或湮灭 hardBufferTokens
+  const ds80 = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0, hardBufferRatio: 0.94 }, { provider: 'deepseek', model: 'deepseek-chat' }, 1_048_576, 256_000, null)
+  const ds90 = __test.resolveBudgetSpec({ thresholdRatio: 0.9, headroomTokens: 0, hardBufferRatio: 0.94 }, { provider: 'deepseek', model: 'deepseek-chat' }, 1_048_576, 256_000, null)
+  assert.equal(ds80.thresholdTokens, Math.floor(1_048_576 * 0.8))
+  assert.equal(ds90.thresholdTokens, Math.floor(1_048_576 * 0.9))
+  assert.equal(ds80.hardBufferTokens, Math.floor(1_048_576 * 0.94))
+  const m128 = __test.resolveBudgetSpec({ thresholdRatio: 0.8, headroomTokens: 0, hardBufferRatio: 0.94 }, { provider: 'p', model: 'm128' }, 128_000, 128_000, null)
+  assert.equal(m128.thresholdTokens, 102_400)
+  assert.equal(m128.hardBufferTokens, 120_320)
+
+  // F2 & F6B: 单步 85k 回合结束进入 idle 后立即采样 usage 并可在到期时触发保活，切回 running 时立即取消在途保活流且不记失败
+  const evs = []
+  let streamCalls = 0
+  let abortedInFlight = false
+  let releaseStream
+  const s2 = {
+    id: 'f2-single-step-' + Date.now(),
+    seq: 1,
+    requestHeader: () => ({ config: { provider: 'deepseek', model: 'deepseek-chat' }, tools: [] }),
+    deriveMessages: () => [{ role: 'user', content: 'hi' }],
+    snapshotEvents: () => evs
+  }
+  const ag2 = { session: s2, status: 'running' }
+  const h2 = { preStep: [], sessionEvent: [], agentStatus: [] }
+  const eff2 = []
+  const ctx2 = {
+    tokenMeter: { measure: () => ({ totalTokens: 85_000, surfaceTokens: 85_000, surfaceDeltaTokens: 0 }) },
+    llm: {
+      async *stream(req) {
+        streamCalls += 1
+        await new Promise((resolve) => {
+          releaseStream = resolve
+          req.signal.addEventListener('abort', () => { abortedInFlight = true; resolve() }, { once: true })
+        })
+        yield { usage: { cacheReadTokens: 85_000, cacheWriteTokens: 0 } }
+      }
+    },
+    on(ev, fn) {
+      if (ev === 'agent/pre-step') h2.preStep.push(fn)
+      if (ev === 'session/event') h2.sessionEvent.push(fn)
+      if (ev === 'agent/status') h2.agentStatus.push(fn)
+    },
+    effect(fn) { eff2.push(fn()) }
+  }
+  let nowOffset = 0
+  const realNow = Date.now
+  try {
+    __test.registerCacheKeeper(ctx2, { liveSetting: (k, fb) => (k === 'keepaliveAfterMs' ? 500 : k === 'cacheTtlMs' ? 60_000 : k === 'minCacheReadTokens' ? 40_000 : k === 'checkEveryMs' ? 60_000 : fb) }, {})
+    await h2.preStep[0]({ agent: ag2, signal: new AbortController().signal }, async () => ({ kind: 'continue', messages: [] }))
+    s2.seq = 2
+    const aEv = { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 85_000 }, message: { content: [{ type: 'text', text: 'ok' }] } } }
+    evs.push(aEv)
+    ctx2.tokenMeter.measure = () => ({ totalTokens: 85_500, surfaceTokens: 85_500, surfaceDeltaTokens: 0, baseline: { kind: 'usage', usage: aEv.data.usage } })
+    for (const fn of h2.sessionEvent) fn(s2, aEv)
+    const st2 = __test.cacheStateOf(s2)
+    assert.equal(st2.cachedPrefixTokens, 85_000, 'assistant/message 落盘即刻更新 cachedPrefixTokens')
+    assert.ok(st2.calibration !== null && st2.windowPrefillBaseline === 85_500, '单步回合结束同步更新校准与 prefill 基线')
+    Date.now = () => realNow() + nowOffset
+    nowOffset = 600
+    ag2.status = 'idle'
+    for (const fn of h2.agentStatus) fn({ agent: ag2, status: 'idle' })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(st2.lastCacheBreak, null, '单步首轮写缓存响应跨 session/event 与 idle 双重观测绝不误报断链')
+    assert.equal(streamCalls, 1, '单步大前缀回合进入 idle 到期应正常触发保活')
+    ag2.status = 'running'
+    for (const fn of h2.agentStatus) fn({ agent: ag2, status: 'running' })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(abortedInFlight, true, '用户发起新请求进入 running 时立即取消在途保活流')
+    assert.equal(st2.consecutiveFailures, 0, '主动取消保活流不得计入连续失败')
+  } finally {
+    Date.now = realNow
+    if (releaseStream) releaseStream()
+    for (const d of eff2) if (typeof d === 'function') d()
+  }
+
+  // F3: 四工具全部声明 host: independent，且 ledger_append 通过 workingDirectory / session.header.cwd 解析外部工作区与远程主机
+  await withLedgerHome(async () => {
+    const extDir = mkdtempSync(join(tmpdir(), 'ccx-ext-ws-'))
+    const subDir = join(extDir, 'pkg')
+    mkdirSync(subDir, { recursive: true })
+    const targetFile = join(subDir, 'mod.js')
+    writeFileSync(targetFile, 'export const MAGIC = 42\n', 'utf8')
+    let remoteMode = false
+    const reg = new Map()
+    const tCtx = {
+      get(name) {
+        if (name === 'workingDirectory') {
+          return {
+            get: () => subDir,
+            host: () => (remoteMode ? { id: 'ssh-box', cwd: '/srv/app' } : undefined)
+          }
+        }
+        return undefined
+      },
+      inject(_d, fn) { fn({ tools: { register(t) { reg.set(t.name, t) } } }) },
+      on() {}
+    }
+    __test.registerLedgerTools(tCtx)
+    __test.registerHistoryTool(tCtx)
+    __test.registerNewContextTool(tCtx, {})
+    for (const name of ['ledger_append', 'ledger_read', 'history', 'new_context']) {
+      assert.equal(reg.get(name)?.host, 'independent', name + ' 必须声明 host: independent')
+    }
+    const s3 = {
+      id: 'f3-wd-session',
+      seq: 2,
+      header: { cwd: extDir },
+      snapshotEvents: () => [{ seq: 1, time: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] } }],
+      eventAt: () => undefined
+    }
+    try {
+      await reg.get('ledger_append').execute({
+        task_id: 't-local', title: 'local', status: 'in_progress', text: 'edit mod', next_step: 'verify',
+        anchors: [{ path: 'mod.js', match: 'MAGIC = 42' }]
+      }, { agent: { session: s3, options: {} }, signal: new AbortController().signal })
+      remoteMode = true
+      const rRemote = await reg.get('ledger_append').execute({
+        task_id: 't-remote', title: 'remote', status: 'in_progress', text: 'edit remote', next_step: 'verify',
+        anchors: [{ path: 'src/server.ts', match: 'listen(8080)' }]
+      }, { agent: { session: s3, options: {} }, signal: new AbortController().signal })
+      assert.match(rRemote.detail, /远程执行主机/)
+      const saved = __test.readLedger(s3)
+      assert.equal(saved[0].anchors[0].path, targetFile)
+      assert.deepEqual(saved[0].anchors[0].lines, [1])
+      assert.equal(saved[1].anchors[0].path, 'src/server.ts')
+    } finally {
+      rmSync(extDir, { recursive: true, force: true })
+    }
+  })
+
+  // F4A & F4B: auto=false 阻断冷缓存自动换窗，且在 DSH 0.4 基类 request-finish cut 分支下绝不触发无效重发
+  let coldCalls = 0
+  const cEvs = [
+    { seq: 1, time: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'q' }] } },
+    { seq: 2, time: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'a' }] } } }
+  ]
+  const cSes = {
+    id: 'f4-cold-' + Date.now(), seq: 2, surface: { nodes: [1, 2], replaceGeneration: 0 },
+    eventAt: (s) => cEvs.find((e) => e.seq === s),
+    deriveEventMessage: (s) => (s === 2 ? cEvs[1].data.message : { role: 'user', content: cEvs[0].data.content }),
+    snapshotEvents: () => cEvs,
+    requestHeader: () => ({ config: { provider: 'deepseek', model: 'deepseek-chat' } })
+  }
+  const cPre = []
+  const cEff = []
+  __test.registerCacheKeeper({
+    tokenMeter: { measure: () => ({ totalTokens: 450_000 }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 } }) },
+    on(ev, fn) { if (ev === 'agent/pre-step') cPre.push(fn) },
+    effect(fn) { cEff.push(fn()) }
+  }, {
+    liveSetting: (k, fb) => (k === 'auto' ? false : k === 'coldSwitch' ? true : k === 'cacheTtlMs' ? 1000 : fb),
+    async compactRegion() { coldCalls += 1; return { shadowedSeqs: [1, 2] } }
+  }, {})
+  __test.cacheStateOf(cSes).lastActivityAt = Date.now() - 10_000
+  await cPre[1]({ agent: { session: cSes }, signal: new AbortController().signal }, async () => ({ kind: 'continue', messages: [] }))
+  assert.equal(coldCalls, 0, 'auto=false 时冷缓存绝不自动换窗')
+  for (const d of cEff) if (typeof d === 'function') d()
+
+  const { Context } = await import('@deepseek-ai/cordis')
+  const cordisCtx = new Context()
+  cordisCtx.provide('llm', { resolveModelInfo: async () => ({ context: { contextWindow: 128_000 } }) })
+  cordisCtx.provide('tokenMeter', { measure: () => ({ totalTokens: 50_000, nodes: [{ seq: 1, tokens: 1000 }, { seq: 2, tokens: 20_000 }, { seq: 3, tokens: 29_000 }] }) })
+  cordisCtx.provide('sessions', { flush: async () => {} })
+  cordisCtx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
+  const cutEvs = [...cEvs, { seq: 3, time: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'q2' }] } }]
+  const cutSes = {
+    ...cSes, seq: 3, surface: { nodes: [1, 2, 3], replaceGeneration: 0 },
+    eventAt: (s) => cutEvs.find((e) => e.seq === s),
+    deriveEventMessage: (s) => (s === 2 ? cutEvs[1].data.message : { role: 'user', content: cutEvs.find((e) => e.seq === s).data.content }),
+    snapshotEvents: () => cutEvs
+  }
+  const fiber = cordisCtx.plugin(CodexCompactionEngine, { auto: false })
+  await fiber
+  const finishAction = await cordisCtx.waterfall('agent/request-finish', {
+    agent: { session: cutSes },
+    reason: { kind: 'max-tokens', maxTokens: 2048 },
+    signal: new AbortController().signal
+  }, async () => undefined)
+  assert.equal(finishAction, undefined, 'auto=false 时不得触发 DSH 0.4 cut 重发')
+  fiber.dispose()
+
+  // F5: 复合 PTC run_code 含业务工具时绝不误判为自指动作，纯自指组合仍准确识别
+  assert.equal(__test.isSelfReferentialCall(JSON.stringify({ code: 'await tools.ledger_read({}); await tools.history({ action: "search" });' }), 'run_code'), true)
+  assert.equal(__test.isSelfReferentialCall(JSON.stringify({ code: 'await tools.apply_patch({ input: p }); await tools.ledger_append({ task_id: "a", title: "b", status: "done", text: "c" });' }), 'run_code'), false)
+  assert.equal(__test.isSelfReferentialCall({ code: 'await tools.ledger_read({}); await tools["mcp__agy-image__health"]({});' }, 'run_code'), false)
+
+  // F6A: 单个客户端 RPC 取消不连坐打断共享 inFlight，也不污染 15 分钟错误退避缓存
+  const updChecker = __test.createUpdateChecker({
+    currentVersion: '2.1.2',
+    fetchImpl: (_url, opts) => new Promise((resolve, reject) => {
+      opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      setTimeout(() => resolve({ ok: true, json: async () => ({ version: '2.9.0', tag_name: 'v2.9.0', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.9.0' }) }), 40)
+    })
+  })
+  const caller1 = new AbortController()
+  const pCaller1 = updChecker.check({ force: false, signal: caller1.signal })
+  const pCaller2 = updChecker.check({ force: false })
+  setTimeout(() => caller1.abort(), 10)
+  const [res1, res2] = await Promise.all([pCaller1, pCaller2])
+  assert.notEqual(res1.status, 'error', '被取消的调用方不返回污染错误态')
+  assert.equal(res2.status, 'update-available', '共享 inFlight 的其他调用方继续正常完成')
+  assert.equal(res2.latestVersion, '2.9.0')
+  updChecker.dispose()
+
+  // F7: HandoffView / ReminderView / UpdateOverlay 无论是否传入 skin prop，每次渲染的 React Hook 调用次数严格恒定
+  const cSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  let cDef
+  new Function('window', cSrc)({ __ModuleLoader__: { load(v) { cDef = v } } })
+  let hookCalls = 0
+  const countingReact = {
+    Fragment: 'F',
+    createElement: (t, p, ...c) => ({ t, p, c }),
+    useState: (init) => { hookCalls += 1; return [typeof init === 'function' ? init() : init, () => {}] },
+    useRef: (init) => { hookCalls += 1; return { current: init } },
+    useEffect: () => { hookCalls += 1 }
+  }
+  const cMod = cDef.factory((n) => { if (n === 'react') return countingReact; throw new Error(n) })
+  for (const [label, Comp] of [['HandoffView', cMod.__test.HandoffView], ['ReminderView', cMod.__test.ReminderView], ['UpdateOverlay', cMod.__test.UpdateOverlay]]) {
+    hookCalls = 0; Comp({ node: { data: { text: 'hi' } }, skin: 'prism' }); const nWith = hookCalls
+    hookCalls = 0; Comp({ node: { data: { text: 'hi' } } }); const nWithout = hookCalls
+    assert.equal(nWith, nWithout, label + ' 在传入与省略 skin prop 时 Hook 数量必须严格一致')
+  }
+
+  // F8: 测试运行时直接解析本机 dsh desk 的 @deepseek-ai/dsh-compaction-basic（>=0.4.0），绝不再落回过期 0.2.2-rc.1 静态拷贝
+  const basePkg = (await import('@deepseek-ai/dsh-compaction-basic/package.json', { with: { type: 'json' } })).default
+  assert.notEqual(basePkg.version, '0.2.2-rc.1', '测试基类不得停留在过期 0.2.2-rc.1')
+  assert.match(basePkg.version, /^0\.(?:[4-9]|\d{2,})\./, '测试基类应直连本机 DSH 0.4+ 宿主版本')
 })

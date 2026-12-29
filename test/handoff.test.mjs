@@ -270,15 +270,15 @@ test('交接信息先给最新请求与上一轮回复，起点压在它们之�
 	assert.equal(handoff.split('接着做').length - 1, 1, '最新请求不重复占轨迹')
 })
 
-test('headroomTokens 默认 0：阈值只受输出预留约束', () => {
-	// 273K 窗口、128K 输出预留：min(0.8 × 273000, 273000 − 128000 − 0) = 145000
+	test('headroomTokens 默认 0：对齐 DSH 0.4 不扣除输出预留，阈值按窗口比例生效', () => {
+	// 273K 窗口、128K 输出预留：min(0.8 × 273000, 273000 − 0) = 218400
 	const spec = __test.resolveBudgetSpec({}, { provider: 'p', model: 'm' }, 273_000, 128_000)
-	assert.equal(spec.thresholdTokens, 145_000)
+	assert.equal(spec.thresholdTokens, 218_400)
 })
 
 test('显式设回 65536 时恢复基类的触发点', () => {
 	const spec = __test.resolveBudgetSpec({ headroomTokens: 65_536 }, { provider: 'p', model: 'm' }, 273_000, 128_000)
-	assert.equal(spec.thresholdTokens, 79_464)
+	assert.equal(spec.thresholdTokens, 207_464)
 })
 
 /** 造一个只够跑压缩入口的引擎壳：compactRegion 换成本地记录，不启动 dsh。 */
@@ -1165,7 +1165,7 @@ test('即时配置：UI_CONFIG_FIELDS 的每个字段都出现在当前生效配
 	assert.equal(live.handoffActions, 12)
 	assert.equal(live.handoffFiles, 12)
 	const spec = __test.resolveBudgetSpec(live, { provider: 'p', model: 'm' }, 100_000, 20_000)
-	assert.equal(spec.thresholdTokens, 50_000, 'min(100000 × 0.5, 100000 − 20000 − 10000) = 50000')
+	assert.equal(spec.thresholdTokens, 50_000, 'min(100000 × 0.5, 100000 − 10000) = 50000')
 	assert.equal('hardTokens' in spec, false, '预算规格不再有硬上限字段')
 })
 
@@ -1354,14 +1354,14 @@ test('gate 是换窗命令锁：未记账成功先调 new_context 被拒，记�
 test('阈值被钳到硬上限的模型参数下，到点只发提醒、不静默自动整窗', async () => {
 	await withLedgerHome(async () => {
 		const { engine, calls, agent } = resetProbeEngine({ atThreshold: true })
-		// 真实模型参数：W=600000、reserved=150000、ratio=0.8、headroom=0 → 阈值 = floor(min(480000, 450000)) = 450000（正好压在 messageBudget 上）。
-		engine.config = { thresholdRatio: 0.8, headroomTokens: 0, auto: true, compactionRetries: 1, maxOverflowRetries: 1, modelPolicies: [] }
+		// 真实模型参数：W=600000、headroom=150000、ratio=0.8 → 阈值 = floor(min(480000, 450000)) = 450000（正好压在 pressureBudget 上）。
+		engine.config = { thresholdRatio: 0.8, headroomTokens: 150_000, auto: true, compactionRetries: 1, maxOverflowRetries: 1, modelPolicies: [] }
 		engine.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 600_000 }, defaultMaxTokens: 150_000 })
 		engine.ctx.tokenMeter.measure = () => ({ totalTokens: 450_000 })
 		agent.session.requestHeader = () => ({ config: { provider: 'q1', model: 'deepseek-v4.1-flash', maxTokens: 150_000 } })
 		delete engine.reachedThreshold
 		const spec = __test.resolveBudgetSpec(engine.config, { provider: 'q1', model: 'deepseek-v4.1-flash' }, 600_000, 150_000)
-		assert.equal(spec.thresholdTokens, 450_000, '阈值 = min(600000×0.8, 600000−150000) = 450000')
+		assert.equal(spec.thresholdTokens, 450_000, '阈值 = min(600000×0.8, 600000−headroom 150000) = 450000')
 		assert.equal('hardTokens' in spec, false, '不再算出硬上限这一路')
 		assert.equal(await engine.compactIfNeeded(agent, 'pressure', undefined), null, '到点先让出一步')
 		assert.deepEqual(calls, [], '到点这一步不自动换窗')
@@ -1389,7 +1389,7 @@ test('客户端配置面板：工作时机时间线只讲清哪一步提醒、�
 	for (const name of flow) { const i = source.indexOf("name: '" + name + "'"); assert.ok(i > at, '时间线节点顺序或缺失：' + name); at = i }
 	for (const node of ["name: '达到阈值', en: 'THRESHOLD', who: '代码', tone: 'code'", "name: '到点这一步', en: 'YIELD', who: '代码', tone: 'code'", "name: '下一步开头', en: 'REMIND', who: '代码 · 提醒', tone: 'remind'", "name: '模型收到提醒', en: 'LEDGER', who: '模型', tone: 'model'", "name: '记完账之后', en: 'NEW CONTEXT', who: '模型 · 命令', tone: 'model'", "name: '命令通过后的下一步', en: 'RESET', who: '代码 · 执行', tone: 'exec'"]) assert.ok(source.includes(node), '时间线缺节点或角色标记：' + node)
 	for (const line of [
-		'用量 ≥ 阈值：阈值 = min(窗口 × 阈值比例, 窗口 − 输出上限 − 阈值余量)。到这一点即触发提醒流程。',
+		'用量 ≥ 阈值：阈值 = min(窗口 × 阈值比例, 窗口 − 阈值余量)。到这一点即触发提醒流程。',
 		'先让出这一步：不压缩，提醒在下一步开头注入。',
 		'注入提醒：到点提醒提示词；账本没新增时每步重发。',
 		'模型先调用 ledger_append：把任务 id、已完成的事、下一步与完成条件写进账本；需要记几条就调几次。还没开始记账时，每一步都会再收到同一张提醒。',

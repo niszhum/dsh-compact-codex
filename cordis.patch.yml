@@ -1,5 +1,5 @@
 # dsh-compact-codex 的 bundle patch —— 由 sync-presets.mjs 生成，请勿手改。
-# 生成来源：@deepseek-ai/dsh-web-app@0.4.0-alpha.1
+# 生成来源：@deepseek-ai/dsh-web-app@0.4.0-rc.1
 #
 # 每个覆盖的 preset 声明行的 config 被完整重述，只把 compression group 里的
 # compaction-basic 换成 dsh-compact-codex。同组的 command-compact 与

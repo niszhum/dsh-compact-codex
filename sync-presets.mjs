@@ -314,11 +314,60 @@ export function generatePatch({ webAppDir, injected, carrierOff = false }) {
   return { content, report, included, excluded, replacedCount, version }
 }
 
+/**
+ * 自动探测本机正在使用的 dsh desk（app.asar）或源码检出的 node_modules 根目录。
+ * @returns {{ nodeModulesDir: string, electronExe?: string } | undefined}
+ */
+export function discoverDshInstallation() {
+  const candidates = []
+  if (process.env.DSH_CHECKOUT && process.env.DSH_CHECKOUT.trim() !== '') {
+    const base = process.env.DSH_CHECKOUT.trim()
+    candidates.push({ nm: join(base, 'node_modules') })
+    candidates.push({ nm: resolve(base, '..') })
+  }
+  if (process.env.DSH_INSTALL_DIR && process.env.DSH_INSTALL_DIR.trim() !== '') {
+    candidates.push({ nm: resolve(process.env.DSH_INSTALL_DIR.trim(), '../..'), exe: process.env.DSH_NODE_EXECUTABLE })
+  }
+  if (process.env.DSH_NODE_EXECUTABLE && process.env.DSH_NODE_EXECUTABLE.trim() !== '') {
+    const exe = process.env.DSH_NODE_EXECUTABLE.trim()
+    candidates.push({ nm: join(dirname(exe), 'resources/app.asar/dsh/node_modules'), exe })
+  }
+  const deskRoots = [
+    'D:/soft/dsh desk',
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs/DeepSeek Harness') : '',
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs/dsh-desktop') : '',
+    process.env.ProgramFiles ? join(process.env.ProgramFiles, 'DeepSeek Harness') : ''
+  ].filter(Boolean)
+  for (const root of deskRoots) {
+    const exe = join(root, 'DeepSeek Harness.exe')
+    candidates.push({ nm: join(root, 'resources/app.asar/dsh/node_modules'), exe: existsSync(exe) ? exe : undefined })
+  }
+  for (const item of candidates) {
+    if (pathExistsCompat(join(item.nm, '@deepseek-ai/dsh/package.json'))) {
+      let exe = item.exe && existsSync(item.exe) ? item.exe : undefined
+      if (!exe) {
+        const asar = splitAsarPath(item.nm)
+        if (asar) {
+          const guessed = join(dirname(dirname(asar.asarFile)), 'DeepSeek Harness.exe')
+          if (existsSync(guessed)) exe = guessed
+        }
+      }
+      return { nodeModulesDir: item.nm, electronExe: exe }
+    }
+  }
+  return undefined
+}
+
 function resolveDefaultWebAppDir() {
   if (process.env.DSH_CHECKOUT !== undefined && process.env.DSH_CHECKOUT.trim() !== '') {
     const base = process.env.DSH_CHECKOUT.trim()
     const nested = join(base, 'node_modules/@deepseek-ai/dsh-web-app')
     return pathExistsCompat(nested) ? nested : base
+  }
+  const found = discoverDshInstallation()
+  if (found !== undefined) {
+    const webApp = join(found.nodeModulesDir, '@deepseek-ai/dsh-web-app')
+    if (pathExistsCompat(webApp)) return webApp
   }
   return join(here, 'node_modules/@deepseek-ai/dsh-web-app')
 }

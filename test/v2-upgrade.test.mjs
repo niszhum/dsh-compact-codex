@@ -2314,3 +2314,95 @@ test('37. v2.1.2 独立审查缺陷全链路回归（DSH 0.4 压力公式 / 单�
   assert.notEqual(basePkg.version, '0.2.2-rc.1', '测试基类不得停留在过期 0.2.2-rc.1')
   assert.match(basePkg.version, /^0\.(?:[4-9]|\d{2,})\./, '测试基类应直连本机 DSH 0.4+ 宿主版本')
 })
+
+test('38. 自包含常驻 systemPrompt 分段：作用域隔离、锚点零污染、顺序位置、卸载自动退场与零外部耦合', async () => {
+  // 1) 文案与常量契约：覆盖本插件四工具、不提任何外部插件工具、不泄露预算数字、不与提醒卡段名冲突
+  assert.equal(__test.SYSTEM_PROMPT_SECTION, 'compact-codex:guidance')
+  assert.notEqual(__test.SYSTEM_PROMPT_SECTION, 'compact-codex:reminder')
+  assert.ok(Number.isFinite(__test.SYSTEM_PROMPT_ORDER), '排序位必须为有限数')
+  assert.ok(__test.SYSTEM_PROMPT_RETIREMENT.trim().length > 0, 'retirement 必须非空')
+  for (const ownTool of ['ledger_read', 'ledger_append', 'history', 'new_context']) {
+    assert.ok(__test.SYSTEM_PROMPT_TEXT.includes(ownTool), `常驻分段必须涵盖本插件工具 ${ownTool}`)
+  }
+  for (const forbidden of ['session_search', 'session_event_search', 'session_trace', 'session_event_read', 'session-query', 'antigravity', 'token', '%']) {
+    assert.equal(__test.SYSTEM_PROMPT_TEXT.toLowerCase().includes(forbidden), false, `常驻分段不得包含外部耦合或预算字样: ${forbidden}`)
+  }
+
+  // 2) 极简 mock ctx 无 systemPrompt 时优雅跳过，不抛错
+  assert.doesNotThrow(() => __test.registerSystemPromptGuidance({}))
+  assert.doesNotThrow(() => __test.registerSystemPromptGuidance({ inject: (_deps, cb) => cb({ tools: {} }) }))
+
+  // 3) 真实 Cordis + dsh-scope + dsh-system-prompt 端到端验证：隔离组内注册、preset 隔离、锚点零污染、卸载退场
+  const { Context } = await import('@deepseek-ai/cordis')
+  const { createScope } = await import('@deepseek-ai/dsh-scope')
+  const { SystemPrompt } = await import('@deepseek-ai/dsh-system-prompt')
+
+  const root = new Context()
+  root.provide('llm', { resolveModelInfo: async () => ({ context: { contextWindow: 128_000 } }) })
+  root.provide('tokenMeter', { measure: () => ({ totalTokens: 1000, nodes: [] }) })
+  root.provide('sessions', { flush: async () => {} })
+  let committedSections = []
+  root.provide('sessionProjections', { register: async () => ({ stateOf: () => ({ sections: committedSections, complete: false, needsRebuild: false }) }) })
+  const spFiber = root.plugin(SystemPrompt)
+  await spFiber
+
+  // 模拟在根锚点行挂载 CodexCompactionPlugin：不实例化压缩引擎、不提供全局 compaction、绝不向全局 systemPrompt 注册分段
+  const anchorHostFiber = root.plugin((ctx) => {
+    ctx.fiber.entry = { options: { id: __test.ANCHOR_ENTRY_ID } }
+    assert.equal(__test.isAnchorEntry(ctx), true)
+    CodexCompactionPlugin.apply(ctx, {})
+  })
+  await anchorHostFiber
+  assert.equal(root.get('compaction'), undefined, '根锚点行不得实例化全局压缩引擎')
+  const globalBefore = await root.systemPrompt.assemble({})
+  assert.equal(globalBefore.sections.some((s) => s.name === __test.SYSTEM_PROMPT_SECTION), false, '根锚点行绝不向全局注册分段')
+
+  // 模拟一个全局后置工具段（order = TOOL_SESSION_QUERY = 2300）用于核验排序位
+  const sqOrder = root.systemPrompt.getSectionOrder('TOOL_SESSION_QUERY')
+  assert.ok(__test.SYSTEM_PROMPT_ORDER < sqOrder, '常驻分段应排在 TOOL_SESSION_QUERY 之前')
+  root.systemPrompt.section({
+    name: 'mock:later-tool',
+    order: sqOrder,
+    text: 'later-tool-guidance',
+    retirement: 'later-tool-retired'
+  })
+
+  // 模拟编程 preset（ptcKey）在带 compaction/toolResultPruner isolate 的子组内通过插件主入口加载
+  const ptcKey = { id: 'ptc' }
+  const chatKey = { id: 'chat' }
+  const ptcScope = createScope(root, ptcKey)
+  const chatScope = createScope(root, chatKey)
+  const compactionGroupCtx = ptcScope.ctx.isolate('compaction').isolate('toolResultPruner')
+  const engineFiber = compactionGroupCtx.plugin(CodexCompactionPlugin, { auto: false })
+  await engineFiber
+
+  const ptcAsm = await root.systemPrompt.assemble({ scope: ptcKey })
+  const ownIdx = ptcAsm.sections.findIndex((s) => s.name === __test.SYSTEM_PROMPT_SECTION)
+  const laterIdx = ptcAsm.sections.findIndex((s) => s.name === 'mock:later-tool')
+  assert.ok(ownIdx >= 0, '编程 preset 作用域必须包含 compact-codex:guidance 分段')
+  assert.equal(ptcAsm.sections[ownIdx].text, __test.SYSTEM_PROMPT_TEXT)
+  assert.ok(laterIdx > ownIdx, 'compact-codex:guidance 必须排在 order=2300 的分段之前')
+
+  // 未挂载本插件的 chat preset 与全局 scope 均不受污染
+  const chatAsm = await root.systemPrompt.assemble({ scope: chatKey })
+  assert.equal(chatAsm.sections.some((s) => s.name === __test.SYSTEM_PROMPT_SECTION), false, 'preset-chat 不得串入该分段')
+  const globalAsm = await root.systemPrompt.assemble({})
+  assert.equal(globalAsm.sections.some((s) => s.name === __test.SYSTEM_PROMPT_SECTION), false, '全局作用域不得泄漏该分段')
+
+  // 卸载插件后自动从该作用域移除分段（并正确带出 retirement）
+  const fakeSession = { id: 'sp-retire-test', snapshotEvents: () => [] }
+  const admittedAsm = await root.systemPrompt.assemble({ scope: ptcKey, session: fakeSession })
+  committedSections = admittedAsm.sections.map((s) => ({ name: s.name, order: s.order, text: s.text }))
+  await engineFiber.dispose()
+  const afterDisposeNoSes = await root.systemPrompt.assemble({ scope: ptcKey })
+  assert.equal(afterDisposeNoSes.sections.some((s) => s.name === __test.SYSTEM_PROMPT_SECTION), false, '卸载后无会话装配不再包含该分段')
+  const afterDisposeWithSes = await root.systemPrompt.assemble({ scope: ptcKey, session: fakeSession })
+  const retiredSec = afterDisposeWithSes.sections.find((s) => s.name === __test.SYSTEM_PROMPT_SECTION)
+  assert.ok(retiredSec && retiredSec.retire === true, '卸载后已接入会话应收到退场标记')
+  assert.equal(retiredSec.text, __test.SYSTEM_PROMPT_RETIREMENT)
+
+  await ptcScope.dispose()
+  await chatScope.dispose()
+  await anchorHostFiber.dispose()
+  await spFiber.dispose()
+})

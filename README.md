@@ -17,7 +17,7 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 - **全后台省费与缓存保护引擎**：用 provider 实报输入对比 `tokenMeter` 纯本地启发式估算（`(surfaceTokens - surfaceDeltaTokens) + toolsEst`）计算 EWMA 平滑校准倍率（`calibrateEstimate`，夹紧 `[0.5, 4.0]`）；刚执行 `tool-result-pruner` 出现负 `surfaceDeltaTokens` 时自动跳过采样、单条 `assistant/message` 去重采样、切换模型立即清空旧倍率，并支持 `estimated` 回退下补读本窗口真实 `usage`；支持 `BodyAfterPrefix` 净增量水位视角与 `postTurnSwitch` 回合尾空闲整理；保活前自动剥离冲突推理参数，遇到全量重写（`cacheRead=0 && cacheWrite>0`）立即计入失败熔断而不刷新活动时间；同时通过 4 项请求指纹在宿主日志给出确切的缓存断链归因。
 - **冷缓存换窗（大窗口比例保护 + 全链路可观测）**：缓存已过期且上下文达到生效下限 `max(coldMinTokens, floor(contextWindow × coldMinRatio))`（默认 `100k` 与 `30%` 窗口取大，1M 窗口生效下限为 `300k`，防止大窗口在 100k–200k 过早冷切）时主动换窗；不调模型，默认开启，并在宿主日志与交接正文/PRISM 交接卡顶栏徽章明确标出本次换窗触发原因。
 - **浏览器半侧渲染与三皮肤热切换**：默认「脉冲电台 PRISM FM」暗黑赛博霓虹卡片，并内置「牢大冰红茶瓶 · MAMBA ICED TEA」（凌晨四点暗夜紫金透光 500mL 康师傅瓶形容器）与「蓝色大肥鱼 · DEEPSEEK WHALE」（独立原创明亮系冰蓝白瓷×藏青漫画墨线二头身 Q 版 DeepSeek 娘干饭手账：非对称双栏明信片插画控制台 + 贴纸探头漫画对白气泡与蓝白活页手账交接卡 + 奶油蜂蜜横线饭点便利贴提醒卡，离线内嵌 05 CHIBI BLUE MAID Q 版 WebP 零外链）；通过 `uiSkin` 即时字段跨配置面板与对话流实时热切换。无构建步骤，手写即产物。
-- **静默新版本提醒（双源抗限流 + 三入口/三皮肤适配）**：Host 侧根锚点通过官方 `/compact-codex` RPC（严格校验 `owner` 权限）并行查询 `raw.githubusercontent.com/.../package.json`（抗 GitHub API 匿名限流）与 GitHub Releases API，内置 6 小时成功缓存、15 分钟失败冷却与外链域名白名单校验；发现新版本时在**配置面板版本横幅**、**插件管理器详情页标题徽章**（`plugins.detail.badge`）以及**全局右下角可忽略三皮肤浮卡**（`shell.overlay`）三处同步提醒，支持一键前往 GitHub、一键复制升级命令、手动立即复查与「忽略此版本」，亦可通过 `checkUpdates` 即时开关随时关闭。绝不向模型上下文注入任何内容。
+- **静默新版本提醒（npm 双源 + 三入口/三皮肤适配）**：Host 侧根锚点通过官方 `/compact-codex` RPC（严格校验 `owner` 权限）并行查询 `registry.npmjs.org` 与 `registry.npmmirror.com` 最新版本，内置 6 小时成功缓存、15 分钟失败冷却与 npm 域名白名单校验；发现新版本时在**配置面板版本横幅**、**插件管理器详情页标题徽章**（`plugins.detail.badge`）以及**全局右下角可忽略三皮肤浮卡**（`shell.overlay`）三处同步提醒，支持一键前往 npm 包页、一键复制 `dsh plugin` npm 更新命令、手动立即复查与「忽略此版本」，亦可通过 `checkUpdates` 即时开关随时关闭。绝不向模型上下文注入任何内容。
 - **插件入口图形配置**：已安装插件 → dsh-compact-codex → 配置 的 CTRL DECK 面板，**29 个即时字段**全部可调：压前与换窗（触发阈值比例、阈值余量、自动压缩开关、到点提醒提示词文本域、未记账步数上限、换窗冷却步数、模型切换重试、溢出恢复重试）、后台节奏与校准（实报校准估算、前缀后净增水位、回合尾空闲整理开关与水位、隐式强收口水位）、交接信息（规模上限、最近动作条数、文件工作集条数）、冷缓存换窗（开关、TTL、上下文绝对下限、窗口比例下限）、缓存保活（开关、首次延迟、最小前缀、空闲预算、连续失败上限、检查周期）、诊断遥测日志（开关、节流间隔）与界面皮肤（`uiSkin`：`prism` 脉冲电台 / `mamba-tea` 牢大冰红茶瓶 / `deepseek-whale` 蓝色大肥鱼）。全部 20 个数值控件均配备草稿态精确数值直输框与跨字段保存前校验；预设栏高亮 `standard` / `ptc` / `minimal` / `cordis` 并灰显标注 `chat · 不替换`。四块读数之下、配置模块之上是一条「工作时机 · WORK TIMELINE」时间线：六步讲清什么时候、谁、执行什么（达到阈值 → 到点让步 → 下一步注入提醒 → 模型记账 → 模型调 `new_context` 过门禁 → 下一步整窗换窗），点节点定位到对应设置；下方独立粉框「溢出自动点 · 上下文溢出 OVERFLOW」写明窗口装不下时由代码兜底整窗。经官方 `configForms` 写根行 `compact-codex-client-anchor` 的 volatile 字段，保存后全局热生效于 4 个工具型 preset，不改 profile 文件、不重建插件实例。
 
 ## 界面
@@ -59,18 +59,21 @@ Codex 风格的压缩后端。以可拆卸插件形式接管 dsh 的 `ctx.compac
 
 - dsh ≥ 0.3.0-alpha.1（`engines.dsh` 优先决定兼容性，`peerDependencies` 同样按这个下限声明，低于它会被 dsh 判为不兼容并禁用）
 - Node.js ≥ 22.5.0（随 dsh 的要求）
-- pnpm（`dsh plugin` 安装依赖时用，桌面版自带）
-- git（从 git 地址安装时用；仓库已在本地则不必）
+- pnpm（`dsh plugin` 安装与更新依赖时用，桌面版自带）
 
-## 安装
+## 安装与更新
 
-本包是标准 dsh 插件：`package.json` 的 `dsh.bundle.patch` 让 dsh 认出它是 Bundle 层，`peerDependencies` 声明由 dsh 运行时提供的包，`files` 白名单决定分发的文件。安装走 dsh 自己的插件命令，不需要手改 profile。
+本包是标准 npm 分发的 dsh 插件：`package.json` 的 `dsh.bundle.patch` 让 dsh 认出它是 Bundle 层，`peerDependencies` 声明由 dsh 运行时提供的包，`files` 白名单决定分发的文件。安装与更新均走 npm（支持官方 `npmjs` 与国内 `npmmirror`），不需要手改 profile。
 
 ```powershell
-dsh plugin --profile desktop add git+https://github.com/niszhum/dsh-compact-codex.git
+# 从 npm 安装
+dsh plugin --profile desktop add dsh-compact-codex
+
+# 通过 npm 更新到最新版本（也可在 DSH「设置 → 插件 → dsh-compact-codex」直接更新）
+dsh plugin --profile desktop add dsh-compact-codex@latest
 ```
 
-需要本机有 `git` 并在 PATH 里。离线环境可以先 `npm pack`，再把产出的 `.tgz` 路径交给 `add`。
+也可在 DSH Desktop「设置 → 插件」中直接通过 npm 包名 `dsh-compact-codex` 安装与更新；离线环境可以先 `npm pack`，再把产出的 `.tgz` 路径交给 `add`。
 
 `dsh plugin --profile <name> add` 做四件事：取包、按 `peerDependencies` 装好宿主提供的包、把包写进 profile 的 `dependencies`、把 `dsh-compact-codex` 追加进 `dsh.profile.bundles`（追加到末尾，天然排在官方 bundle 之后）。装完重启 dsh。
 
@@ -92,9 +95,9 @@ link 指向仓库本体，模块解析走仓库自己的 `node_modules`；pnpm �
 
 **其二，`pnpm install` 后重启 dsh。**
 
-`cordis.patch.yml` 是从官方 preset 生成的，已随包提供；dsh 升级后要重跑 `node ./sync-presets.mjs` 再重启——新版本可能改 preset 声明，patch 要跟着重生成。脚本要读官方 `@deepseek-ai/dsh-web-app/presets`（本包的 `node_modules` 联接或 `DSH_CHECKOUT`）与本目录的 `preset-config.json`，只在 link 开发仓库里跑得起来；tgz / git 安装的副本没有这些目录，需要换新版本时请在有联接的仓库里重新生成并提交 `cordis.patch.yml`。
+`cordis.patch.yml` 是从官方 preset 生成的，已随 npm 包提供；dsh 升级后需由维护者在开发仓库重跑 `node ./sync-presets.mjs` 并发布新的 npm 版本，用户通过 npm 更新插件后重启即可生效。脚本要读官方 `@deepseek-ai/dsh-web-app/presets`（本包的 `node_modules` 联接或 `DSH_CHECKOUT`）与本目录的 `preset-config.json`，仅在 link 开发仓库里需要手动运行。
 
-`link:` 方式额外需要把 dsh 运行时的包联接进仓库（见上一节）；`file:` 与 git 方式由 `peerDependencies` 解析，不需要。
+`link:` 方式额外需要把 dsh 运行时的包联接进仓库（见上一节）；npm 与 `file:` 方式由 `peerDependencies` 自动解析，不需要。
 
 ## 快速开始
 
@@ -147,7 +150,7 @@ Mandatory and immediate: this host-injected step takes priority over all other i
   - 缓存保活：`keepalive`、`keepaliveAfterMs`、`minCacheReadTokens`、`idleKeepaliveBudget`、`maxConsecutiveFailures`、`checkEveryMs`（检查周期，到点后按新周期重新定时）。
   - 诊断遥测日志（仅写宿主日志，不发给模型）：`budgetContext`、`budgetRefreshMs`。
   - 界面皮肤（客户端跨槽位响应式热切换）：`uiSkin`（`prism` 脉冲电台，默认 / `mamba-tea` 暗夜紫金透光康师傅牢大冰红茶瓶 / `deepseek-whale` 二头身 Q 版 DeepSeek 娘蓝色大肥鱼漫画干饭手账）。
-  - 新版本提醒（宿主侧后台静默检查，模型零暴露）：`checkUpdates`（自动检查 GitHub 仓库最新版本并展示更新提醒，默认开；关闭后仍可在配置页手动点「检查更新」）。
+  - 新版本提醒（宿主侧后台静默检查，模型零暴露）：`checkUpdates`（自动检查 npm / npmmirror 最新版本并展示更新提醒，默认开；关闭后仍可在配置页手动点「检查更新」）。
 - 根行把即时值发布到共享状态，四份 preset 各自的实例在每次决策时把这些值叠在自己的 cordis config 之上——保存即对全部 preset 生效，不重建引擎、不重启。引擎的 `config` 是动态只读属性：阈值、余量、重试、`auto`、交接预算、保活与冷缓存参数都在下一次判定/下一次换窗时按当下值读取。
 - 「恢复默认」对已覆盖的字段发 `unset`；保存走 `mutate(ops, revision)`，被更高层覆盖或未过校验时面板会显示拒绝原因。
 - 仍走 cordis config、面板不改的只有：`modelPolicies`（按路由覆盖的数组，命中的路由优先于全局即时值）、`style`（固定 `reset`），以及在 reset 模式下不生效的 `retainRatio`、`retainTokens`、`summarizationProvider`、`summarizationModel`、`maxTokens`。
@@ -249,7 +252,7 @@ node ./sync-presets.mjs
 │  ├─ reminder.js           零预算红线状态机、后台水位计算（含 BodyAfterPrefix 与硬缓冲）、宿主遥测日志
 │  ├─ keeper.js             模块级单一保活定时器、参数清洗、全重写熔断、冷缓存换窗与回合尾静默整理
 │  ├─ tools.js              账本原子落盘、磁盘锚点安全校验、new_context/ledger_*/history（增量索引）注册
-│  ├─ updater.js            Host 侧新版本双源检查器（SemVer 2.0 / 6h 缓存 / 15m 失败退避 / /compact-codex RPC）
+│  ├─ updater.js            Host 侧 npm 双源新版本检查器（npmjs + npmmirror / SemVer 2.0 / 6h 缓存 / 15m 失败退避 / /compact-codex RPC）
 │  └─ client.js             浏览器半侧：三皮肤交接卡、提醒卡、CTRL DECK 30 项精确配置面板与三入口新版本提醒
 ├─ test/
 │  ├─ handoff.test.mjs      核心契约离线断言（59 项）

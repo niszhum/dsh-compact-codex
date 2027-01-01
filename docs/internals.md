@@ -17,7 +17,7 @@ loader 的 patch 语义是按 id 寻址、整体替换目标行的 `config`，�
 
 插件 import 的是 dsh 运行时提供的包（`@deepseek-ai/dsh-compaction-basic`、`dsh-llm` 等），它们不在插件目录的解析路径上。两种安装形态各有解法：
 
-**发布形态（tgz / git / npm）。** `package.json` 的 `peerDependencies` 声明了这些包，pnpm 把它们装进 profile 时为插件建立解析路径，插件目录里不需要副本。
+**发布形态（npm / tgz）。** `package.json` 的 `peerDependencies` 声明了这些包，pnpm 把它们装进 profile 时为插件建立解析路径，插件目录里不需要副本；日常升级走 npm（`dsh plugin --profile desktop add dsh-compact-codex@latest` 或 DSH 插件管理面板）。
 
 **link 形态（开发态）。** `link:` 指向仓库本体，模块解析走仓库自己的 `node_modules`，而 pnpm 不为链接包补 peer 依赖。所以还要把运行时提供的包**联接**过来：
 

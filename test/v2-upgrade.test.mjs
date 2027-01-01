@@ -1802,34 +1802,43 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
   assert.equal(__test.compareSemver('2.1.0+build.9', '2.1.0'), 0)
   assert.equal(__test.compareSemver('not-a-ver', '2.1.0'), null)
 
-  // 36c. 外跳链接安全白名单（拦截非 github.com 与危险协议）
-  assert.equal(__test.sanitizeReleaseUrl('https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0'), 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0')
-  assert.equal(__test.sanitizeReleaseUrl('javascript:alert(1)'), __test.RELEASES_URL)
-  assert.equal(__test.sanitizeReleaseUrl('http://github.com/niszhum/dsh-compact-codex'), __test.RELEASES_URL)
-  assert.equal(__test.sanitizeReleaseUrl('https://evil.example/phish'), __test.RELEASES_URL)
+  // 36c. 外跳链接安全白名单（仅放行 https npm / npmmirror 的 /package/ 页面，拦截 GitHub/危险协议/域绕过）
+  assert.equal(__test.sanitizePackageUrl('https://www.npmjs.com/package/dsh-compact-codex/v/2.2.0'), 'https://www.npmjs.com/package/dsh-compact-codex/v/2.2.0')
+  assert.equal(__test.sanitizePackageUrl('https://npmmirror.com/package/dsh-compact-codex'), 'https://npmmirror.com/package/dsh-compact-codex')
+  assert.equal(__test.sanitizePackageUrl('javascript:alert(1)'), __test.NPM_PACKAGE_URL)
+  assert.equal(__test.sanitizePackageUrl('http://www.npmjs.com/package/dsh-compact-codex'), __test.NPM_PACKAGE_URL)
+  assert.equal(__test.sanitizePackageUrl('https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0'), __test.NPM_PACKAGE_URL)
+  assert.equal(__test.sanitizePackageUrl('https://www.npmjs.com/login'), __test.NPM_PACKAGE_URL)
+  assert.equal(__test.sanitizePackageUrl('https://npmjs.com.evil.example/package/dsh-compact-codex'), __test.NPM_PACKAGE_URL)
+  assert.equal(__test.sanitizePackageUrl('https://evil.example/phish'), __test.NPM_PACKAGE_URL)
 
-  // 36d. 双源合并策略：raw package.json 领先于旧 Release 时仍能检出新版本；新 Release 齐平时附带日志与直达链接
-  const mergedPkgAhead = __test.mergeRemoteVersionSources('2.1.0', { version: '2.2.0' }, { tag_name: 'v1.9.1', name: 'old', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v1.9.1' })
-  assert.equal(mergedPkgAhead.hasUpdate, true)
-  assert.equal(mergedPkgAhead.latestVersion, '2.2.0')
-  assert.equal(mergedPkgAhead.source, 'package.json')
-  assert.equal(mergedPkgAhead.releaseUrl, __test.REPO_URL)
+  // 36d. npm 双源合并策略：同版本优先 npmjs 官方主源并补全镜像元数据；镜像领先或主源失败时择优取 npmmirror；兼容 /latest 与 packument
+  const mergedNpmPrimary = __test.mergeNpmVersionSources('2.1.0', { name: 'dsh-compact-codex', version: '2.2.0' }, { name: 'dsh-compact-codex', 'dist-tags': { latest: '2.2.0' }, versions: { '2.2.0': { description: 'Codex 压缩引擎 npm 新版' } }, time: { '2.2.0': '2026-12-22T00:00:00Z' } })
+  assert.equal(mergedNpmPrimary.hasUpdate, true)
+  assert.equal(mergedNpmPrimary.latestVersion, '2.2.0')
+  assert.equal(mergedNpmPrimary.source, 'npm')
+  assert.equal(mergedNpmPrimary.packageUrl, 'https://www.npmjs.com/package/dsh-compact-codex/v/2.2.0')
+  assert.equal(mergedNpmPrimary.releaseName, 'dsh-compact-codex@2.2.0')
+  assert.ok(mergedNpmPrimary.releaseNotes.includes('Codex 压缩引擎'))
+  assert.equal(mergedNpmPrimary.publishedAt, '2026-12-22T00:00:00Z')
+  assert.equal(mergedNpmPrimary.updateCommand, 'dsh plugin --profile desktop add dsh-compact-codex@latest')
 
-  const mergedRel = __test.mergeRemoteVersionSources('2.1.0', { version: '2.2.0' }, { tag_name: 'v2.2.0', name: 'v2.2.0 正式版', body: '# 标题\n- 优化缓存\n- 新增主题', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0', published_at: '2026-12-22T00:00:00Z' })
-  assert.equal(mergedRel.hasUpdate, true)
-  assert.equal(mergedRel.source, 'github-release')
-  assert.equal(mergedRel.releaseName, 'v2.2.0 正式版')
-  assert.ok(mergedRel.releaseNotes.includes('优化缓存'))
-  assert.equal(mergedRel.releaseUrl, 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.2.0')
+  const mergedMirrorAhead = __test.mergeNpmVersionSources('2.1.0', { version: '2.1.3' }, { version: '2.3.0', description: '镜像抢先同步版' })
+  assert.equal(mergedMirrorAhead.hasUpdate, true)
+  assert.equal(mergedMirrorAhead.latestVersion, '2.3.0')
+  assert.equal(mergedMirrorAhead.source, 'npmmirror')
+  assert.equal(mergedMirrorAhead.packageUrl, 'https://www.npmjs.com/package/dsh-compact-codex/v/2.3.0')
 
-  const mergedUpToDate = __test.mergeRemoteVersionSources('2.1.0', { version: '2.1.0' }, null)
+  const mergedUpToDate = __test.mergeNpmVersionSources('2.1.0', { version: '2.1.0' }, null)
   assert.equal(mergedUpToDate.hasUpdate, false)
   assert.equal(mergedUpToDate.status, 'up-to-date')
-  assert.equal(__test.mergeRemoteVersionSources('2.1.0', null, null), undefined)
+  assert.equal(mergedUpToDate.packageUrl, __test.NPM_PACKAGE_URL)
+  assert.equal(__test.mergeNpmVersionSources('2.1.0', null, null), undefined)
 
-  // 36e. createUpdateChecker：并发去重、6h 缓存、force 绕过缓存、关闭开关零外网、失败冷却与单源容错
+  // 36e. createUpdateChecker：npm 双源并发去重、单源容错、6h 缓存、force 绕过、关闭开关零外网、双源 404 友好提示与失败冷却
   let clock = 1_700_000_000_000
   let fetchCalls = 0
+  const requestedUrls = []
   let enabled = true
   const notified = []
   const checker = __test.createUpdateChecker({
@@ -1841,13 +1850,17 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
     onUpdateAvailable: (s) => notified.push(s.latestVersion),
     async fetchImpl(url) {
       fetchCalls += 1
-      if (url.includes('releases/latest')) return { ok: false, status: 403, async json() { return {} } }
-      return { ok: true, status: 200, async json() { return { version: '2.3.0' } } }
+      requestedUrls.push(url)
+      if (url.includes('registry.npmjs.org')) return { ok: false, status: 503, async json() { return {} } }
+      return { ok: true, status: 200, async json() { return { name: 'dsh-compact-codex', version: '2.3.0', description: 'npmmirror 兜底' } } }
     }
   })
   const [r1, r2] = await Promise.all([checker.check(), checker.check()])
   assert.equal(fetchCalls, 2, '单次双源并发去重只应各请求 1 次（总计 2 次）')
+  assert.ok(requestedUrls.some((u) => u.startsWith('https://registry.npmjs.org/')), '必须请求 npmjs 主源')
+  assert.ok(requestedUrls.some((u) => u.startsWith('https://registry.npmmirror.com/')), '必须请求 npmmirror 镜像源')
   assert.equal(r1.hasUpdate, true)
+  assert.equal(r1.source, 'npmmirror')
   assert.equal(r2.latestVersion, '2.3.0')
   assert.deepEqual(notified, ['2.3.0'], '同一版本只通知一次')
   // 命中缓存不再发外网请求
@@ -1865,6 +1878,21 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
   assert.equal(fetchCalls, 4, '关闭 checkUpdates 时非强制检查零外网请求')
   checker.dispose()
 
+  // 双源均返回 404 时给出明确未发布提示，并在 errorTtlMs 内走错误冷却
+  let notFoundCalls = 0
+  const nfChecker = __test.createUpdateChecker({
+    currentVersion: '2.1.3',
+    now: () => clock,
+    errorTtlMs: 10_000,
+    async fetchImpl() { notFoundCalls += 1; return { ok: false, status: 404, async json() { return {} } } }
+  })
+  const nfSnap = await nfChecker.check()
+  assert.equal(nfSnap.status, 'error')
+  assert.ok(nfSnap.error.includes('npm 尚未发布'), '双源 404 应返回清晰的 npm 未发布诊断')
+  await nfChecker.check()
+  assert.equal(notFoundCalls, 2, '错误冷却期内不得重复请求')
+  nfChecker.dispose()
+
   // 36f. registerUpdateNotifier 挂载 /compact-codex RPC：严格校验 owner 权限与未知方法拒收
   const handlers = new Map()
   const fakeCtx = {
@@ -1878,8 +1906,8 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
     autoStart: false,
     currentVersion: '2.1.0',
     async fetchImpl(url) {
-      if (url.includes('releases/latest')) return { ok: true, status: 200, async json() { return { tag_name: 'v2.4.0', name: 'v2.4.0 新特性', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.4.0', body: '重构更新提醒' } } }
-      return { ok: true, status: 200, async json() { return { version: '2.4.0' } } }
+      if (url.includes('registry.npmjs.org')) return { ok: true, status: 200, async json() { return { name: 'dsh-compact-codex', version: '2.4.0', description: 'npm 正式版' } } }
+      return { ok: true, status: 200, async json() { return { name: 'dsh-compact-codex', version: '2.4.0' } } }
     }
   })
   const rpcFn = handlers.get(__test.UPDATE_RPC_CHANNEL)
@@ -1894,6 +1922,9 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
   assert.equal(okRes.ok, true)
   assert.equal(okRes.value.hasUpdate, true)
   assert.equal(okRes.value.latestVersion, '2.4.0')
+  assert.equal(okRes.value.source, 'npm')
+  assert.equal(okRes.value.packageUrl, 'https://www.npmjs.com/package/dsh-compact-codex/v/2.4.0')
+  assert.equal(okRes.value.updateCommand, 'dsh plugin --profile desktop add dsh-compact-codex@latest')
   regChecker.dispose()
 
   // 36g. Client 侧 PLUGIN_VERSION 对齐、updateStore 状态流转与三入口 VDOM 验收
@@ -1920,26 +1951,34 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
   const hasClass = (n, cls) => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes(cls)
 
   assert.equal(t.PLUGIN_VERSION, pkg.version, '客户端 PLUGIN_VERSION 必须与 package.json version 严格一致')
-  assert.equal(t.safeGithubHref('javascript:alert(1)'), __test.RELEASES_URL)
+  assert.equal(t.safeNpmHref('https://www.npmjs.com/package/dsh-compact-codex/v/2.5.0'), 'https://www.npmjs.com/package/dsh-compact-codex/v/2.5.0')
+  assert.equal(t.safeNpmHref('javascript:alert(1)'), __test.NPM_PACKAGE_URL)
+  assert.equal(t.safeNpmHref('https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.5.0'), __test.NPM_PACKAGE_URL)
+  assert.equal(t.safeNpmHref('https://npmjs.com.evil.example/package/dsh-compact-codex'), __test.NPM_PACKAGE_URL)
+  assert.equal(t.DEFAULT_UPDATE_CMD, __test.DEFAULT_UPDATE_COMMAND)
   t.updateStore.reset()
   assert.equal(t.UpdateOverlay({ skin: 'prism' }), null, '无更新时全局浮卡必须返回 null（零 DOM 干扰）')
   assert.equal(t.PluginDetailUpdateBadge({ subject: { kind: 'bundle', pkg: { name: 'dsh-compact-codex' } } }), null)
 
-  t.updateStore.setSnapshot({ status: 'update-available', currentVersion: pkg.version, latestVersion: '2.5.0', hasUpdate: true, releaseUrl: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.5.0', releaseName: 'v2.5.0', checkedAt: Date.now() })
+  t.updateStore.setSnapshot({ status: 'update-available', currentVersion: pkg.version, latestVersion: '2.5.0', hasUpdate: true, packageName: 'dsh-compact-codex', packageUrl: 'https://www.npmjs.com/package/dsh-compact-codex/v/2.5.0', releaseName: 'dsh-compact-codex@2.5.0', source: 'npm', checkedAt: Date.now() })
   for (const sk of ['prism', 'mamba-tea', 'deepseek-whale']) {
     const ov = t.UpdateOverlay({ skin: sk })
     assert.ok(ov !== null && ov.props['data-ui-skin'] === sk, '浮卡应响应皮肤：' + sk)
+    const links = walk(ov, (n) => n.type === 'a')
+    assert.equal(links.length, 1)
+    assert.equal(links[0].props.href, 'https://www.npmjs.com/package/dsh-compact-codex/v/2.5.0')
   }
   const whaleOv = t.UpdateOverlay({ skin: 'deepseek-whale' })
   assert.equal(walk(whaleOv, (n) => hasClass(n, 'ccu_tape')).length, 1, '大肥鱼浮卡应带斜贴和纸胶带')
   const badgeSelf = t.PluginDetailUpdateBadge({ subject: { kind: 'bundle', pkg: { name: 'dsh-compact-codex' } } })
   assert.ok(badgeSelf !== null && badgeSelf.props['data-compact-codex-update-badge'] === '2.5.0')
+  assert.ok(String(badgeSelf.props.title).includes('npm') && !String(badgeSelf.props.title).includes('GitHub'))
   assert.equal(t.PluginDetailUpdateBadge({ subject: { kind: 'bundle', pkg: { name: 'other-plugin' } } }), null, '详情徽章严禁误挂其他插件')
 
   // 忽略 v2.5.0 后浮卡隐藏，但若发现更新的 v2.6.0 则重新浮出；关闭 checkUpdates 后也隐藏
   t.updateStore.dismissVersion('2.5.0')
   assert.equal(t.UpdateOverlay({ skin: 'prism' }), null, '忽略当前最新版本后浮卡必须隐藏')
-  t.updateStore.setSnapshot({ status: 'update-available', currentVersion: pkg.version, latestVersion: '2.6.0', hasUpdate: true, releaseUrl: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.6.0' })
+  t.updateStore.setSnapshot({ status: 'update-available', currentVersion: pkg.version, latestVersion: '2.6.0', hasUpdate: true, packageName: 'dsh-compact-codex', packageUrl: 'https://www.npmjs.com/package/dsh-compact-codex/v/2.6.0' })
   assert.ok(t.UpdateOverlay({ skin: 'prism' }) !== null, '出现更高新版本 v2.6.0 时浮卡必须重新提醒')
   t.updateStore.setEnabled(false)
   assert.equal(t.UpdateOverlay({ skin: 'prism' }), null, '关闭 checkUpdates 后浮卡必须隐藏')
@@ -2018,7 +2057,7 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
                 rpcCalls.push({ channel, method, payload })
                 return {
                   ok: true,
-                  value: { status: 'update-available', currentVersion: pkg.version, latestVersion: '2.9.0', hasUpdate: true, releaseUrl: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.9.0', releaseName: 'v2.9.0', checkedAt: Date.now() }
+                  value: { status: 'update-available', currentVersion: pkg.version, latestVersion: '2.9.0', hasUpdate: true, packageName: 'dsh-compact-codex', packageUrl: 'https://www.npmjs.com/package/dsh-compact-codex/v/2.9.0', releaseName: 'dsh-compact-codex@2.9.0', source: 'npm', checkedAt: Date.now() }
                 }
               }
             }
@@ -2047,6 +2086,12 @@ test('36. 插件新版本检查与三皮肤三入口提醒全链路（SemVer / �
     assert.equal(list.length, 0, '热卸载必须清空 slot 注册：' + slotName)
   }
   t.updateStore.reset()
+
+  // 36i. package.json 必须满足 npm 公开发布契约（无 private: true、access: public、files 涵盖核心入口）
+  assert.equal(pkg.name, 'dsh-compact-codex')
+  assert.notEqual(pkg.private, true, '面向 npm 更新的包不得保留 private: true')
+  assert.equal(pkg.publishConfig?.access, 'public')
+  assert.ok(Array.isArray(pkg.files) && pkg.files.includes('lib') && pkg.files.includes('cordis.patch.yml'))
 })
 
 test('DSH 0.4+ 兼容：prepareBaseCompactionConfig 在支持 quoteTokens 且移除 compactionRetries 的基类下正确注入与清洗', () => {
@@ -2277,7 +2322,7 @@ test('37. v2.1.2 独立审查缺陷全链路回归（DSH 0.4 压力公式 / 单�
     currentVersion: '2.1.2',
     fetchImpl: (_url, opts) => new Promise((resolve, reject) => {
       opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
-      setTimeout(() => resolve({ ok: true, json: async () => ({ version: '2.9.0', tag_name: 'v2.9.0', html_url: 'https://github.com/niszhum/dsh-compact-codex/releases/tag/v2.9.0' }) }), 40)
+      setTimeout(() => resolve({ ok: true, json: async () => ({ name: 'dsh-compact-codex', version: '2.9.0', description: 'npm test release' }) }), 40)
     })
   })
   const caller1 = new AbortController()

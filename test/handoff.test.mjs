@@ -815,23 +815,39 @@ test('模型切换的 compactPressure 走整窗重置，不保留 retainTokens �
 	assert.deepEqual(calls, [{ start: 2, end: session.surface.nodes[session.surface.nodes.length - 1] }], '从第一个非系统节点一直到表面末尾')
 })
 
-test('到阈值后先裁工具结果：裁完回落就不推迟也不换窗；溢出路径先裁再整窗', async () => {
+test('对齐 DSH 0.4：压力与切模路径不静默裁工具结果（直达提醒/整窗），仅溢出路径先裁再整窗', async () => {
 	const pressure = resetProbeEngine({ atThreshold: true })
-	const state = { at: true, pruned: 0 }
-	pressure.engine.reachedThreshold = async () => state.at
+	let pressurePruned = 0
 	pressure.engine.ctx.get = (name) => name === 'toolResultPruner'
-		? { pruneSession: () => { state.pruned += 1; state.at = false } }
+		? { pruneSession: () => { pressurePruned += 1 } }
 		: undefined
 	const first = await pressure.engine.compactIfNeeded(pressure.agent, 'pressure', undefined)
 	assert.equal(first, null)
-	assert.equal(state.pruned, 1)
-	assert.deepEqual(pressure.calls, [], '裁完读数回落到阈值以下，不该重置')
+	assert.equal(pressurePruned, 0, '常规压力路径严禁静默调用 toolResultPruner（防止占比突降并跳过提醒/击穿缓存）')
+	assert.equal(__test.deferredPressure.get(pressure.agent.session), 'armed', '到阈值必须立即进入 armed 等待发送换窗提醒')
+	assert.deepEqual(pressure.calls, [], '首步仍先让步交由外层注入提醒，而非静默换窗')
+
+	const switchProbe = resetProbeEngine({ atThreshold: true })
+	let switchPruned = 0
+	let switchShrunk = false
+	switchProbe.engine.ctx = {
+		tokenMeter: { measure: () => ({ totalTokens: switchShrunk ? 20_000 : 420_000 }) },
+		llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 8192 }) },
+		get: (name) => name === 'toolResultPruner' ? { pruneSession: () => { switchPruned += 1 } } : undefined
+	}
+	switchProbe.engine.config = { thresholdRatio: 0.4, headroomTokens: 0, compactionRetries: 1, modelPolicies: [] }
+	switchProbe.engine.compactRegion = async (start, end) => { switchProbe.calls.push({ start, end }); switchShrunk = true; return { shadowedSeqs: [start] } }
+	const switchRes = await switchProbe.engine.compactPressure(switchProbe.agent, { config: { provider: 'p2', model: 'm2', maxTokens: 8192 } }, new AbortController().signal, true)
+	assert.ok(switchRes !== null)
+	assert.equal(switchPruned, 0, '模型切换路径超限时严禁先静默裁工具结果')
+	assert.deepEqual(switchProbe.calls, [{ start: 2, end: 4 }], '模型切换超限直接整窗重置')
+
 	const overflow = resetProbeEngine({ atThreshold: false })
 	let overflowPruned = 0
 	overflow.engine.ctx.get = (name) => name === 'toolResultPruner' ? { pruneSession: () => { overflowPruned += 1 } } : undefined
 	await overflow.engine.compactIfNeeded(overflow.agent, 'context-overflow', undefined)
-	assert.equal(overflowPruned, 1, '溢出路径先裁')
-	assert.deepEqual(overflow.calls, [{ start: 2, end: 4 }], '再整窗')
+	assert.equal(overflowPruned, 1, '真实溢出兜底路径仍保留先裁工具结果')
+	assert.deepEqual(overflow.calls, [{ start: 2, end: 4 }], '溢出兜底裁完再整窗')
 })
 
 test('ledger_read 的 current 只返回当前窗口条目，描述里没有不存在的 archive 视图', async () => {

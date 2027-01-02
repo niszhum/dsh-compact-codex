@@ -19,7 +19,7 @@
 
 `summarize()` 的实现是**不摘要**：照 Codex 的 token-budget 换窗（`codex-rs/core/src/compact_token_budget.rs`），完全不发起模型调用，直接以一条代码拼出的检查点替换被选中的那段历史。
 
-被替换的范围由本插件决定：压力压缩、`context-overflow`、模型切换（基类的 `compactPressure` 会按 `retainTokens` 留尾段，本插件覆写为整窗）与 `new_context` 都从第一个非系统节点换到表面末尾；`/compact` 走基类的区间选择，尾段预算传 0。所有路径都不留 `retainTokens` 尾段，换完只剩系统头与交接信息。到阈值后先让 `toolResultPruner` 裁可裁的工具结果并重测（与基类同序），裁完回落就不换窗。
+被替换的范围由本插件决定：压力压缩、`context-overflow`、模型切换（基类的 `compactPressure` 会按 `retainTokens` 留尾段，本插件覆写为整窗）与 `new_context` 都从第一个非系统节点换到表面末尾；`/compact` 走基类的区间选择，尾段预算传 0。所有路径都不留 `retainTokens` 尾段，换完只剩系统头与交接信息。对齐 DSH 0.4 基类：常规压力阈值与模型切换路径不再静默调用 `toolResultPruner` 裁剪历史工具输出（避免击穿 Prompt Cache 及压低占比却跳过提醒与换窗），仅在 `context-overflow` 真实溢出抢救时先裁剪再整窗重置。
 
 这个取舍解决两个问题：
 
@@ -132,7 +132,7 @@ dsh-compact-codex: 诊断遥测 | Context budget as of this step: about 73571 of
 
 提醒绑在用量线上、而不是「提前若干 token 泛泛提醒」，是因为空泛的催促会把模型的注意力拉到剩余量上反复计算、收尾停住；到点提醒给的是具体指令（记账、换窗），没有可算计的量。
 
-还有一个更靠后的位置：**压前的最后一道闸**。基类的 `pre-step` 监听器在本插件的 `next()` 之内先压、后返回，所以插件的注入点永远落在压缩之后——想让模型在压前记账，只能在压缩真正执行的那一处拦一下。`CodexCompactionEngine` 因此覆写了 `compactIfNeeded`：压力路径先判阈值，未到阈值直接返回 `null`；到阈值后先调 `toolResultPruner.pruneSession` 并重测，裁完回落就不换窗；`await-ledger` 阶段整段让过（直接 `return null`）；到点且本窗口还没让步过就 `deferredPressure.set(session, 'armed')` 并记下让步时的会话 `seq`（`armedAtSeq`）后返回 `null`，外层监听器把首张提醒送进这一步；同一步里再次判到点（重入或同模块的多个引擎实例）不算「再次到点」，直接返回 `null` 把机会留给本步的提醒注入，只有到了后续步骤（`seq` 已变）仍停在 `armed` 才自动整窗兜底。提醒注入状态 `injectionStates` 与 `deferredPressure` 一样放模块级、跨引擎实例共享：同一步只注入一张提醒，未记账时的每步重发也按这份共享状态判定。模型切换由基类 pre-step 的 `compactPressure(agent, switched, signal, true)` 触发，本插件同样覆写它：按新路由阈值复测、先裁工具结果、整窗重置；压不回阈值以下时抛错，基类保留原模型。等待窗口与推迟额度都是**一个窗口一轮**：首张提醒发出后，账本未新增就每步重发同一张、开始第一次记账后停止发送；换窗后状态清空，新窗口有自己的一轮（再次到点、发出提醒、未记账则再次持续重发）。模型若一直不记账也不换窗，压力路径不再代它自动整窗，最终由上下文溢出（`context-overflow`）兜底。阈值复算与基类公式对齐（`floor(min(W × ratio, W − 预留 − 余量))`），基类改公式时这里要同步。
+还有一个更靠后的位置：**压前的最后一道闸**。基类的 `pre-step` 监听器在本插件的 `next()` 之内先压、后返回，所以插件的注入点永远落在压缩之后——想让模型在压前记账，只能在压缩真正执行的那一处拦一下。`CodexCompactionEngine` 因此覆写了 `compactIfNeeded`：压力路径先判阈值，未到阈值直接返回 `null`；对齐 DSH 0.4 基类，到阈值后不再静默调 `toolResultPruner.pruneSession` 截断历史工具输出（仅 `context-overflow` 溢出兜底时才裁剪），直接进入让步与提醒流程；`await-ledger` 阶段整段让过（直接 `return null`）；到点且本窗口还没让步过就 `deferredPressure.set(session, 'armed')` 并记下让步时的会话 `seq`（`armedAtSeq`）后返回 `null`，外层监听器把首张提醒送进这一步；同一步里再次判到点（重入或同模块的多个引擎实例）不算「再次到点」，直接返回 `null` 把机会留给本步的提醒注入，只有到了后续步骤（`seq` 已变）仍停在 `armed` 才自动整窗兜底。提醒注入状态 `injectionStates` 与 `deferredPressure` 一样放模块级、跨引擎实例共享：同一步只注入一张提醒，未记账时的每步重发也按这份共享状态判定。模型切换由基类 pre-step 的 `compactPressure(agent, switched, signal, true)` 触发，本插件同样覆写它：按新路由阈值复测、超限时直接整窗重置（不再先静默裁剪工具输出）；压不回阈值以下时抛错，基类保留原模型。等待窗口与推迟额度都是**一个窗口一轮**：首张提醒发出后，账本未新增就每步重发同一张、开始第一次记账后停止发送；换窗后状态清空，新窗口有自己的一轮（再次到点、发出提醒、未记账则再次持续重发）。模型若一直不记账也不换窗，压力路径不再代它自动整窗，最终由上下文溢出（`context-overflow`）兜底。阈值复算与基类公式对齐（`floor(min(W × ratio, W − 预留 − 余量))`），基类改公式时这里要同步。
 节流用进程内 `WeakMap` 而不是 `sessionProjections`：插件生命周期与会话同进程，投影会引入额外服务依赖。进程重启后最多多发一条读数，代价可接受。
 
 ## 任务账本
